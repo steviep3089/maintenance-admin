@@ -66,7 +66,7 @@ test("deploy scripts pin the correct project and restrict function names", () =>
   const test_ = read(join(root, "scripts", "deploy", "deploy-testing.ps1"));
   assert.ok(live.includes(`'${LIVE}'`) && !live.includes(TESTING));
   assert.ok(test_.includes(`'${TESTING}'`) && !test_.includes(LIVE));
-  assert.match(live, /--remote=\$LiveRef" --use-api --no-verify-jwt/);
+  assert.match(live, /--remote=\$LiveRef" --use-api --no-verify-jwt --yes/);
   assert.match(test_, /--project-ref \$TestingRef --workdir/);
   for (const f of LIVE_FUNCTIONS) assert.ok(live.includes(`'${f}'`), f);
   assert.doesNotMatch(live, /prodcheck/);
