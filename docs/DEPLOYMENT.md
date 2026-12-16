@@ -23,7 +23,7 @@ The old `maintenance-admin-testbranch` folder is an archive: never deploy from i
 .\scripts\deploy\deploy-live.ps1 -Function notify-defect
 ```
 
-Safeguards: allow-list of eleven names, hard-coded LIVE ref and explicit `--project-ref` (ignores `supabase/.temp`),
+Safeguards: allow-list of eleven names, hard-coded LIVE ref and explicit `--remote` (ignores `supabase/.temp`),
 must run from the `maintenance-admin` repo on `master` with a clean tree, prints file hash, requires typing the name,
 always `--no-verify-jwt`. Never run `supabase functions deploy` bare or without a name.
 

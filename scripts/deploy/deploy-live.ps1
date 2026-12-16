@@ -27,8 +27,11 @@ Write-Host "Branch / commit     : $branch @ $((git -C $repo rev-parse --short HE
 $answer = Read-Host "Type the function name to deploy to LIVE"
 if ($answer -ne $Function) { throw 'Confirmation did not match. Nothing deployed.' }
 
-# --project-ref is always explicit, so a stale supabase/.temp link can never redirect the deploy.
+# --remote is always explicit, so a stale supabase/.temp link can never redirect the deploy.
 # All allow-listed functions authenticate inside the handler (user JWT or HMAC), so verify_jwt stays off.
 Push-Location $repo
-try { npx supabase functions deploy $Function --project-ref $LiveRef --no-verify-jwt }
+try {
+  npx supabase functions deploy $Function "--remote=$LiveRef" --use-api --no-verify-jwt
+  if ($LASTEXITCODE -ne 0) { throw "Supabase function deployment failed with exit code $LASTEXITCODE" }
+}
 finally { Pop-Location }
