@@ -53,11 +53,13 @@ API key in Contracts. Its private admission table and service-only RPC are in
 The function accepts at most 120 authenticated requests per minute and retains
 request IDs for ten minutes. Invalid signatures do not access the database.
 
-To rotate the signing key without downtime, first set the existing Maintenance
-`CONTRACTS_ASSET_SIGNING_KEY` as `CONTRACTS_ASSET_SIGNING_KEY_PREVIOUS`, then set
-the new Maintenance `CONTRACTS_ASSET_SIGNING_KEY` and switch the Contracts
-`MAINTENANCE_ASSET_SIGNING_KEY` to the same new value. Verify both sides and
-remove the previous key after the transition. Do not log or commit key values.
+To rotate without needing to retrieve the current key, generate a new key and
+first set it as Maintenance `CONTRACTS_ASSET_SIGNING_KEY_PREVIOUS` while leaving
+the current key in place. Switch Contracts `MAINTENANCE_ASSET_SIGNING_KEY` to
+the new value and verify lookup. Then set Maintenance `CONTRACTS_ASSET_SIGNING_KEY`
+to the new value and remove `CONTRACTS_ASSET_SIGNING_KEY_PREVIOUS`. Do not log
+or commit key values. Supabase function secrets are project-wide, so all
+Maintenance Edge Functions can access this signing key.
 
 Rollback Contracts to its captured previous function first. Disable or delete
 only the new Maintenance lookup function, remove its dedicated signing secrets,
