@@ -8,6 +8,7 @@ import {
 } from "./MaintenanceMode";
 import { useMaintenanceStatus } from "./useMaintenanceStatus";
 import { shouldShowMaintenance } from "./maintenanceStatus";
+import PlantBulkImport, { PlantAuditHistory } from "./PlantBulkImport";
 import {
   MAINTENANCE_APP_URL,
   OPEN_APP_LABEL,
@@ -2542,6 +2543,13 @@ function PlantManagementPage() {
     return message.includes("serial_number") || message.includes("machine_reg");
   }
 
+  function plantSaveError(error) {
+    if (error?.code === "23505" && /plant_assets_(normalized_asset_code_unique|asset_code_unique|asset_code_key)/.test(String(error?.message || ""))) {
+      return "An Asset ID with the same spelling, ignoring case and surrounding whitespace, already exists.";
+    }
+    return error.message;
+  }
+
   async function loadPlantData() {
     setLoading(true);
     setMessage("");
@@ -2808,7 +2816,7 @@ function PlantManagementPage() {
       setMessage("Plant item added.");
       await loadPlantData();
     } catch (err) {
-      setMessage(`Error adding plant item: ${err.message}`);
+      setMessage(`Error adding plant item: ${plantSaveError(err)}`);
     } finally {
       setLoading(false);
     }
@@ -2936,7 +2944,7 @@ function PlantManagementPage() {
       cancelEditAsset();
       await loadPlantData();
     } catch (err) {
-      setMessage(`Error updating plant item: ${err.message}`);
+      setMessage(`Error updating plant item: ${plantSaveError(err)}`);
     } finally {
       setSavingAssetId(null);
     }
@@ -3080,6 +3088,8 @@ function PlantManagementPage() {
           )}
         </div>
       </div>
+
+      <PlantBulkImport onImported={loadPlantData} withAuthRetry={withAuthRetry} />
 
       <div style={{ marginBottom: 12 }}>
         <label style={{ marginRight: 8, fontWeight: 600 }}>Division:</label>
@@ -3309,6 +3319,7 @@ function PlantManagementPage() {
                         >
                           Delete
                         </button>
+                        <PlantAuditHistory assetId={assetRow.id} withAuthRetry={withAuthRetry} />
                       </div>
                     )}
                   </td>
