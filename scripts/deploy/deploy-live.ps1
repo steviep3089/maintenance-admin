@@ -7,7 +7,8 @@ $ErrorActionPreference = 'Stop'
 
 $LiveRef = 'zebksrihswwwlejdiboq'
 $Allowed = @('create-user', 'delete-user', 'get-admin-users', 'list-users', 'resend-invite',
-  'send-report-email', 'upload-drive', 'invite-contracts-portal', 'notify-defect', 'notify-expiring-invites')
+  'send-report-email', 'upload-drive', 'invite-contracts-portal', 'notify-defect', 'notify-expiring-invites',
+  'contracts-asset-lookup')
 
 if ($Allowed -notcontains $Function) { throw "Refusing: '$Function' is not one of the allowed LIVE functions: $($Allowed -join ', ')" }
 
@@ -27,7 +28,7 @@ $answer = Read-Host "Type the function name to deploy to LIVE"
 if ($answer -ne $Function) { throw 'Confirmation did not match. Nothing deployed.' }
 
 # --project-ref is always explicit, so a stale supabase/.temp link can never redirect the deploy.
-# All ten functions authenticate inside the handler (user JWT or HMAC), so verify_jwt stays off.
+# All allow-listed functions authenticate inside the handler (user JWT or HMAC), so verify_jwt stays off.
 Push-Location $repo
 try { npx supabase functions deploy $Function --project-ref $LiveRef --no-verify-jwt }
 finally { Pop-Location }

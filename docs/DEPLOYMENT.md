@@ -7,8 +7,8 @@ The old `maintenance-admin-testbranch` folder is an archive: never deploy from i
 
 | Path | Purpose |
 |---|---|
-| `supabase/functions/` | The ten LIVE functions + `_shared/`. Only deployable folder. |
-| `supabase/config.toml` | `verify_jwt=false` for the ten functions (auth is done in each handler). No `project_id`. |
+| `supabase/functions/` | The eleven LIVE functions + `_shared/`. Only deployable folder. |
+| `supabase/config.toml` | `verify_jwt=false` for the eleven functions (auth is done in each handler). No `project_id`. |
 | `supabase/migrations/` | Migration history (already applied on LIVE). Do not `db push`. |
 | `supabase/held/` | Inert Maintenance Mode enforcement drafts. |
 | `supabase/sql/notifications`, `sql/hardening` | LIVE SQL drafts with rollbacks. Run manually in the SQL editor after review. |
@@ -23,7 +23,7 @@ The old `maintenance-admin-testbranch` folder is an archive: never deploy from i
 .\scripts\deploy\deploy-live.ps1 -Function notify-defect
 ```
 
-Safeguards: allow-list of ten names, hard-coded LIVE ref and explicit `--project-ref` (ignores `supabase/.temp`),
+Safeguards: allow-list of eleven names, hard-coded LIVE ref and explicit `--project-ref` (ignores `supabase/.temp`),
 must run from the `maintenance-admin` repo on `master` with a clean tree, prints file hash, requires typing the name,
 always `--no-verify-jwt`. Never run `supabase functions deploy` bare or without a name.
 
@@ -43,6 +43,28 @@ node --test scripts\maintenance-mode\repo-guard.test.mjs scripts\maintenance-mod
 
 Redeploy the previous good commit: `git checkout <good-commit> -- supabase/functions/<name>`, commit on `master`,
 then run `deploy-live.ps1`. SQL rollbacks sit beside each SQL draft (`*_rollback.sql`).
+
+## Contracts asset lookup
+
+The lookup function is authenticated by a dedicated HMAC key, not a Maintenance
+API key in Contracts. Its private admission table and service-only RPC are in
+`supabase/sql/asset-lookup/`. Apply the reviewed SQL explicitly, never with
+`db push`; confirm anonymous and authenticated roles cannot execute the RPC.
+The function accepts at most 120 authenticated requests per minute and retains
+request IDs for ten minutes. Invalid signatures do not access the database.
+
+To rotate the signing key without downtime, first set the existing Maintenance
+`CONTRACTS_ASSET_SIGNING_KEY` as `CONTRACTS_ASSET_SIGNING_KEY_PREVIOUS`, then set
+the new Maintenance `CONTRACTS_ASSET_SIGNING_KEY` and switch the Contracts
+`MAINTENANCE_ASSET_SIGNING_KEY` to the same new value. Verify both sides and
+remove the previous key after the transition. Do not log or commit key values.
+
+Rollback Contracts to its captured previous function first. Disable or delete
+only the new Maintenance lookup function, remove its dedicated signing secrets,
+then apply the adjacent admission rollback after verifying no caller still uses
+it. The old Contracts function uses its previous credential and may still fail
+if that credential is retired; rollback does not restore that credential.
+Never alter notification configuration or existing Maintenance grants.
 
 ## Migration history and `supabase db push`
 

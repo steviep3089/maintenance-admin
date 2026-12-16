@@ -1,8 +1,9 @@
 # Supabase Edge Functions configuration (LIVE project zebksrihswwwlejdiboq is the only deploy target; see docs/DEPLOYMENT.md).
 #
-# The gateway default is verify_jwt=true. verify_jwt=false is set ONLY for the ten functions below, and ONLY because
+# The gateway default is verify_jwt=true. verify_jwt=false is set ONLY for the eleven functions below, and ONLY because
 # each one authenticates the caller inside its handler:
-#  (a) notify-defect and notify-expiring-invites verify an HMAC-SHA256 signed request (_shared/signed_request.ts);
+#  (a) notify-defect, notify-expiring-invites and contracts-asset-lookup verify HMAC-SHA256 signed requests
+#      (_shared/signed_request.ts) and use durable replay protection;
 #  (b) the eight admin functions verify the user's access token with Supabase Auth (_shared/user_auth.ts
 #      getAuthenticatedUser), then check the role (user_roles) and Maintenance Mode. The gateway's legacy
 #      verify_jwt check cannot validate tokens signed with the asymmetric (ES256) signing keys.
@@ -12,6 +13,9 @@
 verify_jwt = false
 
 [functions.notify-expiring-invites]
+verify_jwt = false
+
+[functions.contracts-asset-lookup]
 verify_jwt = false
 
 [functions.create-user]

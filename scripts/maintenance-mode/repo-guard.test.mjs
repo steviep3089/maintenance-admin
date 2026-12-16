@@ -9,21 +9,21 @@ import { execFileSync } from "node:child_process";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const LIVE = "zebksrihswwwlejdiboq";
 const TESTING = "etffoumsopxjptnmhvwh";
-const TEN = ["create-user", "delete-user", "get-admin-users", "list-users", "resend-invite", "send-report-email", "upload-drive", "invite-contracts-portal", "notify-defect", "notify-expiring-invites"];
+const LIVE_FUNCTIONS = ["create-user", "delete-user", "get-admin-users", "list-users", "resend-invite", "send-report-email", "upload-drive", "invite-contracts-portal", "notify-defect", "notify-expiring-invites", "contracts-asset-lookup"];
 
 const walk = (d) => readdirSync(d).flatMap((n) => { const p = join(d, n); return statSync(p).isDirectory() ? walk(p) : [p]; });
 const read = (p) => readFileSync(p, "utf8");
 
-test("supabase/functions holds exactly the ten production functions (+ _shared, deno.json)", () => {
+test("supabase/functions holds exactly the allowed production functions (+ _shared, deno.json)", () => {
   const entries = readdirSync(join(root, "supabase", "functions")).filter((n) => statSync(join(root, "supabase", "functions", n)).isDirectory());
-  assert.deepEqual(entries.sort(), [...TEN, "_shared"].sort());
-  for (const f of TEN) assert.ok(existsSync(join(root, "supabase", "functions", f, "index.ts")), f);
+  assert.deepEqual(entries.sort(), [...LIVE_FUNCTIONS, "_shared"].sort());
+  for (const f of LIVE_FUNCTIONS) assert.ok(existsSync(join(root, "supabase", "functions", f, "index.ts")), f);
 });
 
-test("config.toml sets verify_jwt=false for exactly the ten functions", () => {
+test("config.toml sets verify_jwt=false for exactly the allowed functions", () => {
   const t = read(join(root, "supabase", "config.toml"));
   const found = [...t.matchAll(/^\[functions\.([\w-]+)\]\s*\r?\nverify_jwt\s*=\s*(\w+)/gm)];
-  assert.deepEqual(found.map((m) => m[1]).sort(), [...TEN].sort());
+  assert.deepEqual(found.map((m) => m[1]).sort(), [...LIVE_FUNCTIONS].sort());
   for (const m of found) assert.equal(m[2], "false", m[1]);
   assert.doesNotMatch(t, /project_id/);
 });
@@ -68,6 +68,6 @@ test("deploy scripts pin the correct project, pass --project-ref and restrict fu
   assert.ok(test_.includes(`'${TESTING}'`) && !test_.includes(LIVE));
   assert.match(live, /--project-ref \$LiveRef --no-verify-jwt/);
   assert.match(test_, /--project-ref \$TestingRef --workdir/);
-  for (const f of TEN) assert.ok(live.includes(`'${f}'`), f);
+  for (const f of LIVE_FUNCTIONS) assert.ok(live.includes(`'${f}'`), f);
   assert.doesNotMatch(live, /prodcheck/);
 });
