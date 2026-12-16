@@ -49,7 +49,25 @@ end;
 $$;
 
 alter function public.admit_contracts_asset_lookup(uuid) owner to postgres;
-revoke all on function public.admit_contracts_asset_lookup(uuid) from public;
+revoke all on function public.admit_contracts_asset_lookup(uuid) from public, anon, authenticated;
 grant execute on function public.admit_contracts_asset_lookup(uuid) to service_role;
+
+do $$
+begin
+  if has_function_privilege('anon', 'public.admit_contracts_asset_lookup(uuid)', 'execute')
+    or has_function_privilege('authenticated', 'public.admit_contracts_asset_lookup(uuid)', 'execute')
+    or not has_function_privilege('service_role', 'public.admit_contracts_asset_lookup(uuid)', 'execute')
+    or exists (
+      select 1
+      from pg_proc p
+      cross join lateral aclexplode(p.proacl) a
+      where p.oid = 'public.admit_contracts_asset_lookup(uuid)'::regprocedure
+        and a.grantee not in (p.proowner, 'service_role'::regrole)
+    )
+  then
+    raise exception 'Unexpected asset lookup admission function privileges';
+  end if;
+end;
+$$;
 
 commit;
