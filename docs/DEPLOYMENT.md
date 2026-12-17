@@ -87,13 +87,16 @@ to 2 MB and 500 data rows; formulas are rejected. The original distributed
 template remains compatible. The download fetches the
 division list afresh; workbook copies are snapshots and should be re-downloaded
 if the divisions change. Both the original five-column and extended seven-column
-templates are supported. Other `.xlsx` registers first require column review.
+templates are supported. Recognised, unambiguous columns are mapped automatically;
+missing optional columns do not prevent review. Administrators can inspect and
+change the mappings. Missing required or ambiguous recognised columns require review.
 When a register has multiple eligible worksheets, the administrator must
 select the intended sheet; the Guide sheet is never imported.
 The `Machine` heading is never automatically assigned; an administrator must
-confirm registration, serial number or intentional exclusion. Region values are reconciled per upload. Exact matches ignoring case and
-surrounding whitespace are suggested, but the administrator must accept every
-decision individually or use the explicit "Accept all exact matches" action.
+confirm registration, serial number or intentional exclusion. Region values are reconciled per upload.
+Unique exact matches in the available catalogues are accepted automatically and
+recorded as automatic matches in the existing reconciliation audit. They can be
+reviewed and changed before confirmation; ambiguous names are never auto-linked.
 The guided review offers a single-decision card and a searchable, paginated
 list; leaving or returning to a step retains the reviewed choices. Unmatched regions can be linked to another searchable division, staged
 for creation under the existing `divisions` structure, or disregarded/deferred.

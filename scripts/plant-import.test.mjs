@@ -211,6 +211,19 @@ test("previously distributed five-column templates remain importable", async () 
   assert.equal(rows[0].plant_type, "");
 });
 
+test("duplicate recognised headings are flagged while absent optional fields remain unambiguous", async () => {
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet("Register");
+  sheet.addRow(["Asset ID", "Region", "Plant", "Plant Type"]);
+  sheet.addRow(["A1", "North", "Roller", "Paver"]);
+  const register = await readPlantRegister(asFile(await workbook.xlsx.writeBuffer()));
+  assert.deepEqual(register.ambiguousFields, ["plant_type"]);
+  assert.equal(register.mapping.plant_type, "");
+  assert.equal(register.mapping.serial_number, "");
+  assert.equal(register.mapping.asset_code, "1");
+  assert.equal(register.mapping.divisions, "2");
+});
+
 test("multiple worksheets can be selected without importing the Guide", async () => {
   const workbook = new ExcelJS.Workbook();
   for (const [name, id] of [["North register", "NORTH-1"], ["South register", "SOUTH-1"], ["Guide", "EXAMPLE"]]) {
@@ -563,6 +576,13 @@ test("database preview and atomic import enforce authorization and reject repeat
   const createdHistory = (await db.query("select reconciliation from public.plant_import_history where reference=$1", [createdEntities[0].batch_id])).rows[0];
   assert.equal(createdHistory.reconciliation.regions[0].new_name, "North West");
   assert.equal(createdHistory.reconciliation.regions[0].applied, true);
+  const automaticPlan = { regions: [{ source: "NORTH", affected_rows: 1, action: "link", target_name: "North",
+    new_name: null, suggested_name: "North", suggestion_reason: "Automatically linked: unique exact match.",
+    similar_matches: [], similar_matches_reviewed: false, applied: false }], suppliers: [], plant_types: [] };
+  const automaticReference = randomUUID();
+  await confirmReconciled(automaticReference, [{ ...row("AUDIT-ONLY", "North"), action: "exclude" }], automaticPlan);
+  const automaticHistory = (await db.query("select reconciliation from public.plant_import_history where reference=$1", [automaticReference])).rows[0];
+  assert.equal(automaticHistory.reconciliation.regions[0].suggestion_reason, "Automatically linked: unique exact match.");
   assert.deepEqual((await confirmReconciled(createdEntities[0].batch_id, [proposedRow], planned)).rows[0].result, createdEntities);
   assert.equal((await db.query("select count(*)::int as n from public.divisions where name='North West'")).rows[0].n, 1);
   const nearMatch = { regions: [{ source: "Nort", affected_rows: 1, action: "create", target_name: null, new_name: "Nort",

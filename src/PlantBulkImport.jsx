@@ -35,6 +35,13 @@ function reconcileKey(kind, value) {
   return String(value || "").trim().replace(/\s+/g, " ").toLowerCase();
 }
 
+function targetMatchCount(kind, target, options) {
+  const normalizedTarget = String(target || "").trim().replace(/\s+/g, " ").toLowerCase();
+  const serverKey = (name) => kind === "plant_types" ? name.toLowerCase().replace(/[_/\s]+/g, "")
+    : kind === "regions" ? reconcileKey(kind, name) : name.toLowerCase();
+  return options.filter((item) => serverKey(item.name) === serverKey(normalizedTarget)).length;
+}
+
 function sharedRegionComponents(left, right) {
   const leftParts = reconcileKey("regions", left).split(/[^a-z0-9]+/).filter((part) => part.length >= 4);
   const rightParts = new Set(reconcileKey("regions", right).split(/[^a-z0-9]+/).filter((part) => part.length >= 4));
@@ -52,21 +59,23 @@ function createEntityPlan(register, mapping, entityLists) {
     const similar = options.filter((item) => reconcileKey(kind, item.name) !== key &&
       oneEditApart(key, reconcileKey(kind, item.name)));
     const shared = kind === "regions" ? options.filter((item) => sharedRegionComponents(name, item.name).length > 0) : [];
-    const suggested = exact.length === 1 ? exact[0]
+    const automatic = exact.length === 1 && targetMatchCount(kind, exact[0].name, options) === 1;
+    const suggested = exact.length === 1 ? exact[0] : exact.length > 1 ? null
       : similar.length === 1 ? similar[0] : shared.length === 1 ? shared[0] : null;
     return {
       source: name,
       affectedRows: count,
-      action: exact.length === 1 ? "suggested" : "",
-      targetName: exact.length === 1 ? exact[0].name : "",
-      exactMatch: exact.length === 1,
-      reviewed: false,
+      action: suggested ? "suggested" : "",
+      targetName: suggested?.name || "",
+      automaticMatch: automatic,
+      reviewed: automatic,
       proposedName: name,
       suggestedName: suggested?.name || "",
-      suggestionReason: exact.length === 1 ? "Exact name after case and whitespace normalization."
-        : similar.length === 1 ? "Possible one-character spelling variation; verify before linking."
+      suggestionReason: exact.length === 1 && !automatic ? "Existing names cannot be matched unambiguously; resolve duplicates or defer this value."
+        : exact.length === 1 ? "Exact name after case and whitespace normalization."
+        : exact.length > 1 ? "Multiple existing names match after normalization; resolve duplicates or defer this value."
+          : similar.length === 1 ? "Possible one-character spelling variation; verify before linking."
           : kind === "regions" && shared.length === 1 ? "Shares a region name component; verify whether these are actually the same area. This is only a suggestion."
-          : exact.length > 1 ? "Multiple existing names match after normalization; resolve duplicates or defer this value."
             : similar.length > 1 ? "Several possible spelling matches; choose explicitly or create after review."
               : kind === "regions" && shared.length > 1 ? "Several existing divisions share a name component; choose explicitly or create after review."
                 : "No exact or close spelling match was found.",
@@ -94,7 +103,7 @@ function reconciliationPlanForAudit(plan, entityLists) {
         target_name: action === "link" ? entry.targetName : null,
         new_name: action === "create" ? proposedName : null,
         suggested_name: entry.suggestedName || null,
-        suggestion_reason: entry.suggestionReason,
+        suggestion_reason: entry.automaticMatch ? "Automatically linked: unique exact match." : entry.suggestionReason,
         similar_matches: similarMatches,
         similar_matches_reviewed: action === "create" && (similarMatches.length === 0 || entry.similarMatchesReviewed === true),
       };
@@ -135,7 +144,8 @@ function decisionError(kind, entry, options) {
   if (entry.action === "suggested" && !entry.targetName) return "Choose the suggested match.";
   if (entry.action === "existing" && !list.some((item) => item.name === entry.targetName)) return "Select an existing name.";
   if (["suggested", "existing"].includes(entry.action) &&
-    list.filter((item) => reconcileKey(kind, item.name) === reconcileKey(kind, entry.targetName)).length !== 1) {
+    (list.filter((item) => reconcileKey(kind, item.name) === reconcileKey(kind, entry.targetName)).length !== 1 ||
+      targetMatchCount(kind, entry.targetName, list) !== 1)) {
     return "This match is ambiguous. Resolve the duplicate names or skip this item.";
   }
   if (entry.action === "create") {
@@ -151,12 +161,12 @@ function decisionError(kind, entry, options) {
 }
 
 function decisionStatus(entry) {
-  if (!entry.reviewed) return entry.exactMatch ? "Exact match" : entry.suggestedName ? "Suggested" : "Needs review";
+  if (!entry.reviewed) return entry.action === "suggested" ? "Suggested" : "Needs review";
   if (["defer", "disregard"].includes(entry.action)) return "Skipped";
   return entry.action === "create" ? "New" : "Matched";
 }
 
-function EntityReconciliation({ plan, options, onChange, onAcceptExact, onApply, onBack, disabled, totalRows, issueCount }) {
+function EntityReconciliation({ plan, options, onChange, onApply, onBack, disabled, totalRows, reviewChecks }) {
   const [view, setView] = useState("card");
   const [currentKey, setCurrentKey] = useState("");
   const [search, setSearch] = useState("");
@@ -169,13 +179,11 @@ function EntityReconciliation({ plan, options, onChange, onAcceptExact, onApply,
   const entries = Object.entries(plan).flatMap(([kind, items]) =>
     items.map((entry, index) => ({ kind, index, entry, key: `${kind}:${index}` })));
   const remaining = entries.filter(({ entry }) => !entry.reviewed);
-  const exact = entries.filter(({ entry }) => entry.exactMatch);
-  const pendingExact = exact.filter(({ entry }) => !entry.reviewed && entry.action === "suggested");
-  const current = entries.find((item) => item.key === currentKey)
-    || remaining.find(({ entry }) => !entry.exactMatch)
-    || remaining[0] || entries[0];
-  const currentIndex = current ? entries.findIndex((item) => item.key === current.key) : -1;
-  const reviewedCount = entries.length - remaining.length;
+  const automatic = entries.filter(({ entry }) => entry.automaticMatch);
+  const queries = entries.filter(({ entry }) => !entry.automaticMatch);
+  const current = entries.find((item) => item.key === currentKey) || remaining[0];
+  const currentIndex = current ? queries.findIndex((item) => item.key === current.key) : -1;
+  const reviewedCount = queries.filter(({ entry }) => entry.reviewed).length;
   const filtered = entries.filter(({ kind, entry }) =>
     (category === "all" || category === kind) &&
     (status === "all" || decisionStatus(entry) === status) &&
@@ -190,9 +198,8 @@ function EntityReconciliation({ plan, options, onChange, onAcceptExact, onApply,
   }
   function advance(item, update) {
     onChange(item.kind, item.index, { ...update, reviewed: true });
-    const next = entries.find((candidate) => candidate.key !== item.key && !candidate.entry.reviewed && !candidate.entry.exactMatch)
-      || entries.find((candidate) => candidate.key !== item.key && !candidate.entry.reviewed);
-    setCurrentKey(next?.key || item.key);
+    const next = entries.find((candidate) => candidate.key !== item.key && !candidate.entry.reviewed);
+    setCurrentKey(next?.key || "");
     setOptionSearch("");
     setError("");
   }
@@ -210,23 +217,23 @@ function EntityReconciliation({ plan, options, onChange, onAcceptExact, onApply,
     }
     onApply();
   }
-  const progress = entries.length ? Math.round(reviewedCount * 100 / entries.length) : 100;
+  const progress = queries.length ? Math.round(reviewedCount * 100 / queries.length) : 100;
   return <section className="plant-import-review" aria-label="Review decisions">
-    <div className="plant-import-section-heading"><div><p className="plant-import-eyebrow">STEP 3 OF 5</p>
-      <h4>Review decisions</h4><p>Match regions, suppliers and plant types before reviewing machinery.</p></div>
+    <div className="plant-import-section-heading"><div><p className="plant-import-eyebrow">STEP 2 OF 4</p>
+      <h4>Review queries</h4><p>Check names that need a decision before reviewing machinery.</p></div>
       <button type="button" className="plant-btn plant-btn-secondary" onClick={() => setView(view === "table" ? "card" : "table")}>
         {view === "table" ? "Back to decisions" : "View all"}</button></div>
-    <div className="plant-import-stats">
+    <div className="plant-import-stats plant-import-stats-three">
       <div><span>Machinery records</span><strong>{totalRows}</strong></div>
-      <div><span>Exact matches</span><strong>{exact.length}</strong></div>
-      <div><span>Decisions remaining</span><strong>{remaining.length}</strong></div>
-      <div><span>Outstanding issues</span><strong>{issueCount}</strong></div>
+      <div><span>Automatically matched</span><strong>{automatic.length}</strong></div>
+      <div><span>Queries remaining</span><strong>{remaining.length}</strong></div>
     </div>
-    <p className="plant-import-count-note">Issues are counted by affected row. Existing machinery is checked in the next step.</p>
+    <div className="plant-import-help"><strong>Machinery checks in the next step</strong>
+      <p>Numeric Asset IDs: {reviewChecks.numeric} · Possible serial numbers: {reviewChecks.serial} · Missing Asset IDs: {reviewChecks.missing} · Other checks: {reviewChecks.other}</p>
+      <p>One record can appear in more than one group. Existing machinery is checked in the next step.</p>
+    </div>
     <div className="plant-import-banner">
-      <div><strong>{remaining.length} decisions remaining</strong><span> {reviewedCount} of {entries.length} reviewed</span></div>
-      {pendingExact.length > 0 && <button type="button" className="plant-btn plant-btn-secondary" disabled={disabled}
-        onClick={() => { onAcceptExact(); setError(""); }}>Accept all exact matches ({pendingExact.length})</button>}
+      <div><strong>{remaining.length} queries remaining</strong><span> {reviewedCount} of {queries.length} queries reviewed</span></div>
     </div>
     <div className="plant-import-progress" role="progressbar" aria-label="Decision progress" aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100}>
       <span style={{ width: `${progress}%` }} />
@@ -238,13 +245,13 @@ function EntityReconciliation({ plan, options, onChange, onAcceptExact, onApply,
           <option value="all">All categories</option>{Object.entries(entityLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
         </select></label>
         <label>Status<select value={status} onChange={(event) => { setStatus(event.target.value); setPage(0); }}>
-          <option value="all">All statuses</option>{["Exact match", "Suggested", "Needs review", "Matched", "New", "Skipped"].map((item) => <option key={item}>{item}</option>)}
+          <option value="all">All statuses</option>{["Suggested", "Needs review", "Matched", "New", "Skipped"].map((item) => <option key={item}>{item}</option>)}
         </select></label>
       </div>
       <div className="plant-import-table-wrap"><table className="plant-import-table"><thead><tr><th>Category</th><th>Incoming name</th><th>Machines</th><th>Status</th><th /></tr></thead>
         <tbody>{filtered.slice(visiblePage * pageSize, (visiblePage + 1) * pageSize).map((item) => <tr key={item.key}>
           <td>{entityLabels[item.kind]}</td><td>{item.entry.source}</td><td>{item.entry.affectedRows}</td>
-          <td><StatusBadge status={decisionStatus(item.entry)} /></td>
+          <td><StatusBadge status={decisionStatus(item.entry)} />{item.entry.automaticMatch && " Automatic"}</td>
           <td><button type="button" className="plant-btn plant-btn-link" onClick={() => choose(item)}>Review</button></td>
         </tr>)}</tbody></table>
         {filtered.length === 0 && <p className="plant-import-empty">No decisions match these filters.</p>}
@@ -266,7 +273,6 @@ function EntityReconciliation({ plan, options, onChange, onAcceptExact, onApply,
           ["create", `Create ${current.entry.source}`],
           ["existing", `Select another ${current.kind === "regions" ? "division" : entityLabels[current.kind].toLowerCase()}`],
           ["disregard", current.kind === "regions" ? "Disregard affected records" : "Leave this field blank"],
-          ["defer", "Skip for now"],
         ].map(([value, label]) => <label key={value} className={current.entry.action === value ? "plant-action selected" : "plant-action"}>
           <input type="radio" name={`decision-${current.key}`} checked={current.entry.action === value}
             onChange={() => { onChange(current.kind, current.index, {
@@ -302,13 +308,13 @@ function EntityReconciliation({ plan, options, onChange, onAcceptExact, onApply,
       <details className="plant-import-help"><summary>About suggestions and new names</summary>
         <p>Suggestions need your approval and do not establish that regions are the same. New names are checked again and created only when you confirm the import.</p></details>
       {error && <p className="plant-import-error" role="alert">{error}</p>}
-      <div className="plant-import-card-footer"><span>Decision {currentIndex + 1} of {entries.length}</span><div>
-        <button type="button" className="plant-btn plant-btn-secondary" disabled={currentIndex <= 0} onClick={() => choose(entries[currentIndex - 1])}>Previous</button>
+      <div className="plant-import-card-footer"><span>{current.entry.automaticMatch ? "Automatic match" : current.entry.reviewed ? "Reviewed query" : `Query ${reviewedCount + 1} of ${queries.length}`}</span><div>
+        <button type="button" className="plant-btn plant-btn-secondary" disabled={currentIndex <= 0} onClick={() => choose(queries[currentIndex - 1])}>Previous</button>
         <button type="button" className="plant-btn plant-btn-secondary" disabled={disabled} onClick={() => advance(current, { action: "defer" })}>Skip</button>
         <button type="button" className="plant-btn plant-btn-primary" disabled={disabled} onClick={acceptCurrent}>Accept &amp; next</button>
       </div></div>
-    </div> : <p className="plant-import-empty">No names need matching.</p>}
-    <div className="plant-import-footer"><button type="button" className="plant-btn plant-btn-secondary" onClick={onBack} disabled={disabled}>Back to columns</button>
+    </div> : <p className="plant-import-empty">No queries remain. Review automatic matches in View all if needed.</p>}
+    <div className="plant-import-footer"><button type="button" className="plant-btn plant-btn-secondary" onClick={onBack} disabled={disabled}>Back to upload</button>
       <button type="button" className="plant-btn plant-btn-primary" onClick={apply} disabled={disabled || remaining.length > 0}>Review machinery</button></div>
   </section>;
 }
@@ -405,6 +411,7 @@ function ImportReport({ history }) {
             : <ul>{history.reconciliation[kind].map((item, index) => <li key={`${item.source}-${index}`}>
               {item.source} ({item.affected_rows} rows): {item.action}
               {item.action === "link" ? ` to ${item.target_name}` : item.action === "create" ? ` as ${item.new_name}${item.applied ? " (created)" : " (not created; no selected row used it)"}` : ""}
+              {item.suggestion_reason === "Automatically linked: unique exact match." ? " (automatically matched)" : ""}
               {item.similar_matches?.length ? `; names reviewed: ${item.similar_matches.join(", ")}` : ""}
             </li>)}</ul>}
         </section>)}
@@ -458,6 +465,84 @@ function PlantImportHistory({ withAuthRetry }) {
       <button type="button" style={buttonStyle} disabled={busy || offset === 0} onClick={() => load(Math.max(0, offset - 20))}>Previous</button>{" "}
       <button type="button" style={buttonStyle} disabled={busy || items.length < 20} onClick={() => load(offset + 20)}>Next</button>
     </div>}
+  </section>;
+}
+
+function ColumnMappingEditor({ file, register, mapping, sheetReviewed, machineReviewed, disabled, hasPreviousReview, onApply, onBack }) {
+  const [selectedRegister, setSelectedRegister] = useState(register);
+  const [selectedMapping, setSelectedMapping] = useState(mapping);
+  const [sheetChecked, setSheetChecked] = useState(sheetReviewed);
+  const [machineChecked, setMachineChecked] = useState(machineReviewed);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+
+  async function changeSheet(name) {
+    setLoading(true);
+    setError("");
+    try {
+      const loaded = await readPlantRegister(file, name);
+      setSelectedRegister(loaded);
+      setSelectedMapping(loaded.mapping);
+      setSheetChecked(true);
+      setMachineChecked(false);
+    } catch (problem) {
+      setError(plantImportErrorMessage(problem, "read the worksheet"));
+    } finally { setLoading(false); }
+  }
+
+  function apply() {
+    setError("");
+    try {
+      if (!sheetChecked) throw new PlantImportValidationError("Select the worksheet to import.");
+      if (!selectedMapping.asset_code || !selectedMapping.divisions) {
+        throw new PlantImportValidationError("Map Asset ID and divisions / region before continuing.");
+      }
+      if (selectedRegister.columns.some((column) => column.name.toLowerCase() === "machine") && !machineChecked) {
+        throw new PlantImportValidationError("Review the Machine column and confirm its mapping or intentional exclusion.");
+      }
+      const changed = register.sheet.name !== selectedRegister.sheet.name ||
+        Object.keys(selectedMapping).some((field) => selectedMapping[field] !== mapping[field]);
+      if (hasPreviousReview && changed && !window.confirm("Changing columns or worksheet will reset your review decisions. Continue?")) return;
+      onApply(selectedRegister, selectedMapping, sheetChecked, machineChecked);
+    } catch (problem) {
+      setError(plantImportErrorMessage(problem, "prepare the reconciliation"));
+    }
+  }
+
+  return <section className="plant-import-mapping" aria-label="Column and region mapping">
+    <h4>Match your columns</h4>
+    <p>Check that each field is matched to the right spreadsheet column.</p>
+    {selectedRegister.sheetNames.length > 1 && <label>Worksheet{" "}
+      <select value={sheetChecked ? selectedRegister.sheet.name : ""} disabled={disabled || loading} onChange={(event) => changeSheet(event.target.value)}>
+        {!sheetChecked && <option value="">Select worksheet</option>}
+        {selectedRegister.sheetNames.map((name) => <option key={name} value={name}>{name}</option>)}
+      </select>
+    </label>}
+    <p className="plant-import-note">Gang, unnamed, Order Type and Business columns are ignored.</p>
+    <div className="plant-import-mapping-head"><span>Plant field</span><span>Spreadsheet column</span><span>Examples</span></div>
+    {[
+      ["asset_code", "Asset ID"], ["supplier", "Supplier"], ["plant_type", "Plant type"],
+      ["description", "Plant description"], ["machine_reg", "Machine registration"],
+      ["serial_number", "Serial number"], ["divisions", "Divisions / region"],
+    ].map(([field, label]) => <div key={field} className="plant-import-mapping-row">
+      <label htmlFor={`plant-map-${field}`}>{label}{["asset_code", "divisions"].includes(field) && <span className="plant-required"> Required</span>}</label>
+      <select id={`plant-map-${field}`} value={selectedMapping[field] || ""} disabled={disabled || loading} onChange={(event) => {
+        setSelectedMapping((previous) => ({ ...previous, [field]: event.target.value }));
+        if (field === "machine_reg" || field === "serial_number") setMachineChecked(false);
+      }}>
+        <option value="">Not mapped</option>
+        {selectedRegister.columns.filter((column) => !column.ignored &&
+          (column.name.toLowerCase() !== "machine" || field === "machine_reg" || field === "serial_number")).map((column) =>
+          <option key={column.index} value={String(column.index)}>{column.name} (column {column.index})</option>)}
+      </select>
+      <span className="plant-import-samples">{selectedMapping[field] ? columnSamples(selectedRegister, selectedMapping[field]).join(" · ") || "(blank)" : "—"}</span>
+    </div>)}
+    {selectedRegister.columns.some((column) => column.name.toLowerCase() === "machine") &&
+      <label className="plant-import-check"><input type="checkbox" checked={machineChecked} disabled={disabled || loading} onChange={(event) => setMachineChecked(event.target.checked)} />
+        I have checked whether Machine contains registrations or serial numbers, or left it unmapped.</label>}
+    {error && <p className="plant-import-error" role="alert">{error}</p>}
+    <div className="plant-import-footer">{onBack && <button type="button" className="plant-btn plant-btn-secondary" onClick={onBack} disabled={disabled || loading}>Back to upload</button>}
+      <button type="button" className="plant-btn plant-btn-primary" disabled={disabled || loading} onClick={apply}>Apply column mapping</button></div>
   </section>;
 }
 
@@ -551,6 +636,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
   }
 
   async function preparePreview(parsed, reconciliation = auditReconciliation) {
+    const sourceUnchanged = JSON.stringify(rows) === JSON.stringify(parsed);
     const newNames = Object.fromEntries(Object.entries(reconciliation).map(([kind, entries]) => [
       kind,
       new Set(entries.filter((entry) => entry.action === "create").map((entry) =>
@@ -601,8 +687,10 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
     }).map((row) => [row.row_number, true])));
     setRows(parsed);
     setPreview(displayData);
-    setNumericGroupReviewed(false);
-    setSerialChoices({});
+    if (!sourceUnchanged) {
+      setNumericGroupReviewed(false);
+      setSerialChoices({});
+    }
   }
 
   async function previewImport() {
@@ -610,60 +698,49 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
     setMessage("");
     try {
       if (!file) throw new PlantImportValidationError("Choose a completed workbook first.");
+      if (register) {
+        setStage(reviewSummary.rows.length ? 3 : 2);
+        return;
+      }
       const loaded = await readPlantRegister(file);
-      setRows([]);
-      setPreview(null);
-      setDecisions({});
       setReport(null);
       setRegister(loaded);
       setMapping(loaded.mapping);
-      setSheetReviewed(loaded.sheetNames.length === 1 || loaded.sheet.name === "Plant Import");
+      setSheetReviewed(loaded.sheetNames.length === 1);
       setMachineReviewed(false);
-      setNumericGroupReviewed(false);
-      setEntityPlan({ regions: [], suppliers: [], plant_types: [] });
-      setAuditReconciliation({ regions: [], suppliers: [], plant_types: [] });
-      setStage(2);
+      if (loaded.sheetNames.length === 1 && loaded.mapping.asset_code && loaded.mapping.divisions &&
+        !loaded.ambiguousFields.length && !loaded.columns.some((column) => column.name.toLowerCase() === "machine")) {
+        openReconciliation(loaded, loaded.mapping, true, false, true);
+      } else {
+        setStage(2);
+      }
     } catch (error) {
       setMessage(plantImportErrorMessage(error, "read the workbook"));
     } finally { setBusy(false); }
   }
 
-  async function changeSheet(name) {
-    setBusy(true);
+  function openReconciliation(selectedRegister, selectedMapping, selectedSheetReviewed, selectedMachineReviewed, fresh = false) {
     setMessage("");
-    try {
-      const loaded = await readPlantRegister(file, name);
-      setRegister(loaded);
-      setMapping(loaded.mapping);
-      setMachineReviewed(false);
-      setNumericGroupReviewed(false);
-      setSheetReviewed(true);
-      setEntityPlan({ regions: [], suppliers: [], plant_types: [] });
+    const sourceRegions = Object.fromEntries(mappedValueGroups(selectedRegister, selectedMapping, "divisions").map((item) => [item.name, item.name]));
+    const parsed = mapPlantRegister(selectedRegister, selectedMapping, sourceRegions);
+    const changed = fresh || !register || !reviewSummary.rows.length || register.sheet.name !== selectedRegister.sheet.name ||
+      Object.keys(selectedMapping).some((field) => selectedMapping[field] !== mapping[field]);
+    setRegister(selectedRegister);
+    setMapping(selectedMapping);
+    setSheetReviewed(selectedSheetReviewed);
+    setMachineReviewed(selectedMachineReviewed);
+    setReviewSummary({ rows: parsed });
+    if (changed) {
+      setEntityPlan(createEntityPlan(selectedRegister, selectedMapping, { divisions, suppliers, plantTypes }));
       setAuditReconciliation({ regions: [], suppliers: [], plant_types: [] });
-    } catch (error) {
-      setMessage(plantImportErrorMessage(error, "read the worksheet"));
-    } finally { setBusy(false); }
-  }
-
-  function openReconciliation() {
-    setMessage("");
-    try {
-      if (!sheetReviewed) throw new PlantImportValidationError("Select the worksheet to import.");
-      if (!mapping.asset_code || !mapping.divisions) throw new PlantImportValidationError("Map Asset ID and divisions / region before continuing.");
-      const machine = register.columns.find((column) => column.name.toLowerCase() === "machine");
-      if (machine && !machineReviewed) {
-        throw new PlantImportValidationError("Review the Machine column and confirm its mapping or intentional exclusion.");
-      }
-      const sourceRegions = Object.fromEntries(mappedValueGroups(register, mapping, "divisions").map((item) => [item.name, item.name]));
-      const parsed = mapPlantRegister(register, mapping, sourceRegions);
-      setReviewSummary({ rows: parsed });
-      if (!Object.values(entityPlan).some((entries) => entries.length)) {
-        setEntityPlan(createEntityPlan(register, mapping, { divisions, suppliers, plantTypes }));
-      }
-      setStage(3);
-    } catch (error) {
-      setMessage(plantImportErrorMessage(error, "prepare the reconciliation"));
+      setRows([]);
+      setPreview(null);
+      setDecisions({});
+      setReviewedConflicts({});
+      setNumericGroupReviewed(false);
+      setSerialChoices({});
     }
+    setStage(3);
   }
 
   async function previewMapped() {
@@ -777,16 +854,13 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
   function changeEntityDecision(kind, index, update) {
     setEntityPlan((previous) => ({
       ...previous,
-      [kind]: previous[kind].map((entry, entryIndex) => entryIndex === index ? { ...entry, ...update } : entry),
+      [kind]: previous[kind].map((entry, entryIndex) => {
+        if (entryIndex !== index) return entry;
+        const changed = ["action", "targetName", "proposedName", "similarMatchesReviewed"]
+          .some((key) => key in update && update[key] !== entry[key]);
+        return { ...entry, ...update, ...(changed ? { automaticMatch: false } : {}) };
+      }),
     }));
-  }
-
-  function acceptExactMatches() {
-    setEntityPlan((previous) => Object.fromEntries(Object.entries(previous).map(([kind, entries]) => [
-      kind,
-      entries.map((entry) => entry.exactMatch && !entry.reviewed && entry.action === "suggested"
-        ? { ...entry, reviewed: true } : entry),
-    ])));
   }
 
   function setDecision(rowNumber, update) {
@@ -883,21 +957,19 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
   const sourceByNumber = new Map(rows.map((row) => [row.row_number, row]));
   const groupedNumericIds = register && rows.length ? groupedNumericAssetIds(register, mapping, rows) : [];
   const groupedSerialRows = groupedMachineValueRows(rows);
-  const issueRows = new Set();
-  for (const row of reviewSummary.rows) {
-    const updated = rows.find((item) => item.row_number === row.row_number) || row;
-    const sourceErrors = updated.input_errors?.some((error) =>
-      row.input_errors?.some((original) => original.field === error.field && original.message === error.message));
-    if (!updated.asset_code || sourceErrors) issueRows.add(row.row_number);
-    for (const [kind, field] of [["regions", "divisions"], ["suppliers", "supplier"], ["plant_types", "plant_type"]]) {
-      const values = kind === "regions" ? row[field].split(",") : [row[field]];
-      if (entityPlan[kind].some((entry) => entry.reviewed &&
-        (entry.action === "defer" || (kind === "regions" && entry.action === "disregard")) &&
-        values.some((value) => reconcileKey(kind, value) === reconcileKey(kind, entry.source)))) {
-        issueRows.add(row.row_number);
-      }
-    }
-  }
+  const reviewRows = reviewSummary.rows.map((row) => rows.find((item) => item.row_number === row.row_number) || row);
+  const numericReviewRows = register ? groupedNumericAssetIds(register, mapping, reviewRows) : [];
+  const serialReviewRows = groupedMachineValueRows(reviewRows);
+  const numericReviewNumbers = new Set(numericReviewRows.map((row) => row.row_number));
+  const serialReviewNumbers = new Set(serialReviewRows.map((row) => row.row_number));
+  const reviewChecks = {
+    numeric: numericReviewRows.length,
+    serial: serialReviewRows.length,
+    missing: reviewRows.filter((row) => !row.asset_code).length,
+    other: reviewRows.filter((row) => row.input_errors?.some((error) =>
+      !(numericReviewNumbers.has(row.row_number) && error.field === "asset_code" && /may have lost precision or formatting/.test(error.message)) &&
+      !(serialReviewNumbers.has(row.row_number) && error.field === "machine_reg" && /may be a serial number/.test(error.message)))).length,
+  };
   const proposed = auditReconciliation
     ? Object.entries(auditReconciliation).flatMap(([kind, entries]) => entries
       .filter((entry) => entry.action === "create" && selected.some((row) => {
@@ -950,27 +1022,29 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
     }
   }
   const locked = busy || !!pending;
+  const displayStage = stage <= 1 ? 1 : stage <= 3 ? 2 : stage - 1;
   return (
     <section aria-labelledby="plant-import-heading" className="plant-import">
       <div className="plant-import-header"><div><p className="plant-import-eyebrow">PLANT MANAGEMENT</p>
         <h3 id="plant-import-heading">Bulk import plant</h3>
-        <p>Bring machinery into your plant register in five simple steps.</p></div>
+        <p>Bring machinery into your plant register in four simple steps.</p></div>
         <button type="button" className="plant-btn plant-btn-secondary" onClick={downloadTemplate} disabled={locked}>Download Excel template</button>
       </div>
       <nav className="plant-import-steps" aria-label="Import progress">
-        {["Upload", "Match columns", "Review decisions", "Review machinery", "Confirm import"].map((label, index) =>
-          <div key={label} className={`plant-import-step ${stage === index + 1 ? "active" : stage > index + 1 ? "complete" : ""}`}
-            aria-current={stage === index + 1 ? "step" : undefined}>
+        {["Upload", "Review queries", "Review machinery", "Confirm import"].map((label, index) =>
+          <div key={label} className={`plant-import-step ${displayStage === index + 1 ? "active" : displayStage > index + 1 ? "complete" : ""}`}
+            aria-current={displayStage === index + 1 ? "step" : undefined}>
             <span>{index + 1}</span><strong>{label}</strong>
           </div>)}
       </nav>
       {stage === 1 && <div className="plant-import-upload">
-        <div><p className="plant-import-eyebrow">STEP 1 OF 5</p><h4>Upload your spreadsheet</h4>
+        <div><p className="plant-import-eyebrow">STEP 1 OF 4</p><h4>Upload your spreadsheet</h4>
           <p>Choose an Excel template or an existing machinery register.</p></div>
         <label className="plant-import-file">Choose an Excel file{" "}
           <input key={inputKey} type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" disabled={locked}
           onChange={(event) => {
             setFile(event.target.files?.[0] || null); setRegister(null); setPreview(null); setRows([]); setDecisions({});
+            setReviewSummary({ rows: [] }); setSheetReviewed(false); setMachineReviewed(false);
             setNumericGroupReviewed(false);
             setEntityPlan({ regions: [], suppliers: [], plant_types: [] });
             setAuditReconciliation({ regions: [], suppliers: [], plant_types: [] });
@@ -978,7 +1052,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
           }} />
         </label>
         <div className="plant-import-footer"><span>.xlsx only · Up to 500 records</span>
-          <button type="button" className="plant-btn plant-btn-primary" onClick={previewImport} disabled={locked || !file}>Continue to column matching</button></div>
+          <button type="button" className="plant-btn plant-btn-primary" onClick={previewImport} disabled={locked || !file}>Proceed to upload</button></div>
       </div>}
       {stage !== 1 && <div className="plant-import-filebar"><span>{file?.name}</span>
         <button type="button" className="plant-btn plant-btn-link" onClick={() => {
@@ -990,50 +1064,22 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
       {pending && !preview && !pending.error && <button type="button" style={buttonStyle} disabled={busy} onClick={confirmImport}>Retry same confirmation</button>}
       {message && <p role="status">{message}</p>}
       {report && <ImportReport history={report} />}
-      {register && stage === 2 && <section className="plant-import-mapping" aria-label="Column and region mapping">
-        <p className="plant-import-eyebrow">STEP 2 OF 5</p><h4>Match your columns</h4>
-        <p>Check that each field is matched to the right spreadsheet column.</p>
-        {register.sheetNames.length > 1 && <label>Worksheet{" "}
-          <select value={sheetReviewed ? register.sheet.name : ""} disabled={locked} onChange={(event) => changeSheet(event.target.value)}>
-            {!sheetReviewed && <option value="">Select worksheet</option>}
-            {register.sheetNames.map((name) => <option key={name} value={name}>{name}</option>)}
-          </select>
-        </label>}
-        <p className="plant-import-note">Gang, unnamed, Order Type and Business columns are ignored.</p>
-        <div className="plant-import-mapping-head"><span>Plant field</span><span>Spreadsheet column</span><span>Examples</span></div>
-        {[
-          ["asset_code", "Asset ID"], ["supplier", "Supplier"], ["plant_type", "Plant type"],
-          ["description", "Plant description"], ["machine_reg", "Machine registration"],
-          ["serial_number", "Serial number"], ["divisions", "Divisions / region"],
-        ].map(([field, label]) => <div key={field} className="plant-import-mapping-row">
-          <label htmlFor={`plant-map-${field}`}>{label}{["asset_code", "divisions"].includes(field) && <span className="plant-required"> Required</span>}</label>
-          <select id={`plant-map-${field}`} value={mapping[field] || ""} disabled={locked} onChange={(event) => {
-            setMapping((previous) => ({ ...previous, [field]: event.target.value }));
-            setNumericGroupReviewed(false);
-            setEntityPlan({ regions: [], suppliers: [], plant_types: [] });
-            setAuditReconciliation({ regions: [], suppliers: [], plant_types: [] });
-            setRows([]); setPreview(null); setDecisions({});
-            if (field === "machine_reg" || field === "serial_number") setMachineReviewed(false);
-          }}>
-            <option value="">Not mapped</option>
-            {register.columns.filter((column) => !column.ignored &&
-              (column.name.toLowerCase() !== "machine" || field === "machine_reg" || field === "serial_number")).map((column) =>
-              <option key={column.index} value={String(column.index)}>{column.name} (column {column.index})</option>)}
-          </select>
-          <span className="plant-import-samples">{mapping[field] ? columnSamples(register, mapping[field]).join(" · ") || "(blank)" : "—"}</span>
-        </div>)}
-        {register.columns.some((column) => column.name.toLowerCase() === "machine") &&
-          <label className="plant-import-check"><input type="checkbox" checked={machineReviewed} disabled={locked} onChange={(event) => setMachineReviewed(event.target.checked)} />
-            I have checked whether Machine contains registrations or serial numbers, or left it unmapped.</label>}
-        <div className="plant-import-footer"><button type="button" className="plant-btn plant-btn-secondary" onClick={() => setStage(1)} disabled={locked}>Back</button>
-          <button type="button" className="plant-btn plant-btn-primary" disabled={locked} onClick={openReconciliation}>Review decisions</button></div>
-      </section>}
-      {stage === 3 && <EntityReconciliation plan={entityPlan} options={{ divisions, suppliers, plantTypes }}
-        onChange={changeEntityDecision} onAcceptExact={acceptExactMatches} onApply={previewMapped} onBack={() => setStage(2)}
-        disabled={locked} totalRows={reviewSummary.rows.length} issueCount={issueRows.size} />}
+      {register && stage === 2 && <><p className="plant-import-eyebrow">STEP 2 OF 4</p>
+        <p>Some columns need your review before continuing.</p>
+        <ColumnMappingEditor file={file} register={register} mapping={mapping} sheetReviewed={sheetReviewed}
+          machineReviewed={machineReviewed} disabled={locked} onApply={openReconciliation} onBack={() => setStage(1)} /></>}
+      {register && stage === 3 && <>
+        <details className="plant-import-help"><summary>Review or change column mapping</summary>
+          <ColumnMappingEditor file={file} register={register} mapping={mapping} sheetReviewed={sheetReviewed}
+            machineReviewed={machineReviewed} disabled={locked} hasPreviousReview onApply={openReconciliation} />
+        </details>
+        <EntityReconciliation key={`${register.sheet.name}:${JSON.stringify(mapping)}`} plan={entityPlan} options={{ divisions, suppliers, plantTypes }}
+          onChange={changeEntityDecision} onApply={previewMapped} onBack={() => setStage(1)}
+          disabled={locked} totalRows={reviewSummary.rows.length} reviewChecks={reviewChecks} />
+      </>}
       {preview && (stage === 4 || stage === 5) && (
         <div>
-          {stage === 4 && <><p className="plant-import-eyebrow">STEP 4 OF 5</p><h4>Review machinery</h4>
+          {stage === 4 && <><p className="plant-import-eyebrow">STEP 3 OF 4</p><h4>Review machinery</h4>
           <div className="plant-import-stats"><div><span>Total records</span><strong>{preview.length}</strong></div>
             <div><span>Selected records</span><strong>{selected.length}</strong></div>
             <div><span>Outstanding review decisions</span><strong>{issueDecisionCount}</strong></div>
@@ -1041,7 +1087,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
           <p className="plant-import-count-note">Numeric IDs count as one group decision; other issues count once per record and category. A record can have more than one issue.</p>
           <details className="plant-import-help"><summary>How machinery review works</summary>
             <p>Existing records are excluded by default. Choose which fields to update; existing values cannot be replaced with blanks. Existing Asset IDs and division assignments are retained.</p></details></>}
-          {stage === 5 && <><p className="plant-import-eyebrow">STEP 5 OF 5</p><h4>Confirm import</h4>
+          {stage === 5 && <><p className="plant-import-eyebrow">STEP 4 OF 4</p><h4>Confirm import</h4>
           <section aria-label="Final reconciliation summary" className="plant-import-confirm">
             <h5 style={{ marginTop: 0 }}>Final confirmation summary</h5>
             <div className="plant-import-summary-grid">

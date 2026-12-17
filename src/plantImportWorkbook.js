@@ -201,11 +201,13 @@ export async function readPlantRegister(file, sheetName) {
     return { index: index + 1, name, ignored: !name || ignoredHeading.test(name) };
   });
   const mapping = Object.fromEntries(importFields.map((field) => [field, ""]));
+  const ambiguousFields = [];
   for (const field of importFields) {
     const matches = columns.filter((column) => !column.ignored && aliases[column.name.toLowerCase()] === field);
     if (matches.length === 1) mapping[field] = String(matches[0].index);
+    if (matches.length > 1) ambiguousFields.push(field);
   }
-  return { sheet, sheetNames: sheets.map((item) => item.name), columns, mapping };
+  return { sheet, sheetNames: sheets.map((item) => item.name), columns, mapping, ambiguousFields };
 }
 
 function normalizeDivisionName(value) {
