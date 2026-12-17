@@ -10,9 +10,35 @@ import { PGlite } from "@electric-sql/pglite";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import { applyMachineValueDecisions, columnSamples, groupedMachineValueRows, groupedNumericAssetIds, mappedValueGroups, normalizePlantTypeName, makePlantTemplate, readPlantWorkbook, readPlantRegister, mapPlantRegister, regionValues, makeErrorReport, makeReconciliationReport, makeReconciliationWorkbook, summarizeReconciliation } from "../src/plantImportWorkbook.js";
 import { confirmationSummary, exclusionReasons, machineryIssues, machineryStatus } from "../src/plantImportReview.js";
+import { confirmationErrorMessage, PlantImportValidationError, plantImportErrorMessage } from "../src/plantImportErrors.js";
 
 const divisions = [{ name: "Midlands" }, { name: "North" }, { name: "South" }];
 const asFile = (bytes, name = "plant.xlsx") => new File([bytes], name);
+
+test("import errors distinguish actionable validation from private technical details", async () => {
+  const invalidFile = asFile(new Uint8Array(), "register.csv");
+  await assert.rejects(readPlantRegister(invalidFile), (error) =>
+    error instanceof PlantImportValidationError && plantImportErrorMessage(error, "read the workbook") === "Choose an .xlsx workbook.");
+  const technical = new Error("SQL SELECT secret; stack trace; private workbook contents");
+  const message = plantImportErrorMessage(technical, "prepare the preview");
+  assert.match(message, /try again.*system administrator/i);
+  assert.doesNotMatch(message, /SQL|secret|stack|workbook contents/i);
+  assert.doesNotMatch(plantImportErrorMessage(new Error("Choose an .xlsx workbook."), "read the workbook"), /Choose an .xlsx/);
+});
+
+test("confirmation guidance distinguishes unsubmitted and uncertain writes", () => {
+  const reference = "1b56c77d-42b3-4f2d-8aa9-438322da4344";
+  const technical = new Error("database credentials and SQL");
+  const before = confirmationErrorMessage(technical, reference, false);
+  assert.match(before, /could not be started/i);
+  assert.doesNotMatch(before, new RegExp(reference));
+  const uncertain = confirmationErrorMessage(technical, reference, true);
+  assert.match(uncertain, /may or may not have completed.*import history/i);
+  assert.match(uncertain, new RegExp(reference));
+  assert.doesNotMatch(uncertain, /credentials|SQL/);
+  const stale = confirmationErrorMessage({ message: "Existing asset changed or is unavailable; preview it again" }, reference, true);
+  assert.match(stale, /changed.*history.*fresh preview/i);
+});
 
 test("machinery review separates issue items from affected records and counts selected changes", () => {
   const fieldChoices = () => Object.fromEntries(["description", "serial_number", "machine_reg", "supplier", "plant_type"].map((field) => [field, { action: "retain", value: "" }]));
@@ -240,13 +266,13 @@ test("rejects formulas, bad headers and wrong file types", async () => {
   await assert.rejects(readPlantWorkbook(asFile(new Uint8Array([0]), "plant.xlsx")), /not a valid/);
   await assert.rejects(readPlantWorkbook(asFile(new Uint8Array(2 * 1024 * 1024 + 1))), /2 MB/);
   const oversizedReference = zipSync({ "xl/worksheets/sheet1.xml": strToU8('<worksheet><row r="9999999"/></worksheet>') });
-  await assert.rejects(readPlantWorkbook(asFile(oversizedReference)), /archive is invalid|out-of-range/);
+  await assert.rejects(readPlantWorkbook(asFile(oversizedReference)), PlantImportValidationError);
   const encodedReference = zipSync({ "xl/worksheets/sheet1.xml": strToU8('<worksheet><row label=">" r="&#57;&#57;&#57;&#57;"/></worksheet>') });
-  await assert.rejects(readPlantWorkbook(asFile(encodedReference)), /archive is invalid|invalid worksheet reference/);
+  await assert.rejects(readPlantWorkbook(asFile(encodedReference)), PlantImportValidationError);
   const traversal = zipSync({ "xl/worksheets/../worksheets/sheet1.xml": strToU8("test") });
-  await assert.rejects(readPlantWorkbook(asFile(traversal)), /invalid archive paths/);
+  await assert.rejects(readPlantWorkbook(asFile(traversal)), PlantImportValidationError);
   const bomb = zipSync({ "xl/worksheets/sheet1.xml": new Uint8Array(17 * 1024 * 1024) });
-  await assert.rejects(readPlantWorkbook(asFile(bomb)), /allowed size/);
+  await assert.rejects(readPlantWorkbook(asFile(bomb)), PlantImportValidationError);
 });
 
 test("numeric identifiers retain supported formatting and uncertain cells are flagged per row", async () => {

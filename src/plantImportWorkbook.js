@@ -1,4 +1,5 @@
 import { Unzip, UnzipInflate, strFromU8, zipSync } from "fflate";
+import { PlantImportValidationError } from "./plantImportErrors.js";
 
 export const MAX_IMPORT_ROWS = 500;
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
@@ -61,20 +62,20 @@ function inspectZip(bytes) {
   const names = new Set();
   const unzip = new Unzip((file) => {
     entries += 1;
-    if (entries > 1000) throw new Error("Workbook contains too many files.");
+    if (entries > 1000) throw new PlantImportValidationError("The workbook contains too many files. Use a smaller workbook or the template.");
     if (file.name.startsWith("/") || file.name.includes("\\") ||
       file.name.split("/").some((part) => part === "." || part === "..") || names.has(file.name)) {
-      throw new Error("Workbook contains invalid archive paths.");
+      throw new PlantImportValidationError("This workbook cannot be imported safely. Save a new .xlsx file or use the template.");
     }
     names.add(file.name);
-    if (/vbaProject\.bin$/i.test(file.name)) throw new Error("Macro-enabled workbooks are not supported.");
+    if (/vbaProject\.bin$/i.test(file.name)) throw new PlantImportValidationError("Macro-enabled workbooks are not supported. Save a copy without macros.");
     const worksheet = /^xl\/worksheets\/[^/]+\.xml$/i.test(file.name);
-    if (worksheet && ++worksheets > 20) throw new Error("Workbook contains too many worksheets.");
+    if (worksheet && ++worksheets > 20) throw new PlantImportValidationError("The workbook has more than 20 worksheets. Remove unneeded worksheets and try again.");
     const chunks = [];
     file.ondata = (err, chunk, final) => {
       if (err) { error = err; return; }
       expanded += chunk.length;
-      if (expanded > MAX_EXPANDED_BYTES) throw new Error("Workbook expands beyond the allowed size.");
+      if (expanded > MAX_EXPANDED_BYTES) throw new PlantImportValidationError("The workbook is too large to open safely. Use a smaller workbook.");
       chunks.push(chunk);
       if (final) {
         const content = new Uint8Array(chunks.reduce((sum, part) => sum + part.length, 0));
@@ -86,10 +87,10 @@ function inspectZip(bytes) {
           for (const [tag] of tags) {
             const reference = tag.match(/\b(?:r|ref)\s*=\s*["']([^"']+)["']/i)?.[1];
             if (!reference) continue;
-            if (reference.includes("&")) throw new Error("Workbook contains an invalid worksheet reference.");
+            if (reference.includes("&")) throw new PlantImportValidationError("The workbook contains an invalid worksheet reference. Save a new copy or use the template.");
             for (const cell of reference.matchAll(/([A-Za-z]+)?(\d+)/g)) {
               if (Number(cell[2]) > 1000 || (cell[1] && cell[1].length > 2)) {
-                throw new Error("Workbook contains an out-of-range worksheet reference.");
+                throw new PlantImportValidationError("Keep the worksheet within the first 1,000 rows and 50 columns, then try again.");
               }
             }
           }
@@ -102,10 +103,10 @@ function inspectZip(bytes) {
   unzip.register(UnzipInflate);
   for (let offset = 0; offset < bytes.length; offset += 4096) {
     unzip.push(bytes.subarray(offset, offset + 4096), offset + 4096 >= bytes.length);
-    if (error) throw new Error("The workbook archive is invalid or expands beyond the allowed size.");
+    if (error) throw new PlantImportValidationError("The workbook cannot be opened safely. Save it again as an .xlsx file or use the template.");
   }
-  if (!entries) throw new Error("The workbook archive is empty or invalid.");
-  if (Object.keys(contents).length !== entries) throw new Error("The workbook archive is incomplete.");
+  if (!entries) throw new PlantImportValidationError("The workbook is empty or invalid. Save it again as an .xlsx file or use the template.");
+  if (Object.keys(contents).length !== entries) throw new PlantImportValidationError("The workbook is incomplete. Save it again as an .xlsx file or use the template.");
   return zipSync(contents, { level: 0 });
 }
 
@@ -121,7 +122,7 @@ function decimalText(value) {
 }
 
 function importCell(cell, field, heading) {
-  if (cell.formula || cell.sharedFormula) throw new Error(`Row ${cell.row}: formulas are not allowed.`);
+  if (cell.formula || cell.sharedFormula) throw new PlantImportValidationError(`Row ${cell.row}: formulas are not allowed. Replace them with values before uploading.`);
   if (cell.value == null) return { value: "" };
   if (typeof cell.value === "string") return { value: cell.value.trim() };
   if (typeof cell.value !== "number" || !Number.isFinite(cell.value)) {
@@ -165,11 +166,11 @@ const aliases = {
 const ignoredHeading = /^(?:order\s*type|business|gang|employee|name|driver|operator|operative|staff|worker|person)(?:\b|$)/i;
 
 export async function readPlantRegister(file, sheetName) {
-  if (!file.name.toLowerCase().endsWith(".xlsx")) throw new Error("Choose an .xlsx workbook.");
-  if (!file.size || file.size > MAX_FILE_BYTES) throw new Error("The workbook must be no larger than 2 MB.");
+  if (!file.name.toLowerCase().endsWith(".xlsx")) throw new PlantImportValidationError("Choose an .xlsx workbook.");
+  if (!file.size || file.size > MAX_FILE_BYTES) throw new PlantImportValidationError("Choose a non-empty workbook no larger than 2 MB.");
   const bytes = new Uint8Array(await file.arrayBuffer());
   if (bytes[0] !== 0x50 || bytes[1] !== 0x4b || bytes[2] !== 0x03 || bytes[3] !== 0x04) {
-    throw new Error("The selected file is not a valid .xlsx workbook.");
+    throw new PlantImportValidationError("The selected file is not a valid .xlsx workbook. Save it again as .xlsx or use the template.");
   }
   const safeBytes = inspectZip(bytes);
   const { default: ExcelJS } = await import("exceljs-hardened");
@@ -177,21 +178,21 @@ export async function readPlantRegister(file, sheetName) {
   try {
     await workbook.xlsx.load(safeBytes);
   } catch {
-    throw new Error("The workbook could not be read. Use the downloaded template.");
+    throw new PlantImportValidationError("The workbook could not be read. Save it again as .xlsx or use the downloaded template.");
   }
   const sheets = workbook.worksheets.filter((candidate) =>
     candidate.name.toLowerCase() !== "guide" && candidate.state === "visible"
   );
   const sheet = sheetName ? sheets.find((candidate) => candidate.name === sheetName)
     : sheets.find((candidate) => candidate.name === "Plant Import") || sheets[0];
-  if (!sheet) throw new Error("The workbook contains no available import worksheet.");
+  if (!sheet) throw new PlantImportValidationError("The workbook contains no available import worksheet. Add a visible worksheet and try again.");
   if (sheet.rowCount > 1000 || sheet.columnCount > 50) {
-    throw new Error("Use a worksheet within the first 1,000 rows and 50 columns.");
+    throw new PlantImportValidationError("Use a worksheet within the first 1,000 rows and 50 columns.");
   }
   for (let rowNumber = 1; rowNumber <= sheet.rowCount; rowNumber++) {
     for (let column = 1; column <= sheet.columnCount; column++) {
       const cell = sheet.getRow(rowNumber).getCell(column);
-      if (cell.formula || cell.sharedFormula) throw new Error(`Row ${rowNumber}: formulas are not allowed.`);
+      if (cell.formula || cell.sharedFormula) throw new PlantImportValidationError(`Row ${rowNumber}: formulas are not allowed. Replace them with values before uploading.`);
     }
   }
   const columns = Array.from({ length: sheet.columnCount }, (_, index) => {
@@ -260,17 +261,17 @@ export function columnSamples(register, index) {
 
 export function mapPlantRegister(register, mapping, regions = {}) {
   const selected = Object.values(mapping).filter(Boolean);
-  if (!mapping.asset_code || !mapping.divisions) throw new Error("Map Asset ID and divisions before continuing.");
-  if (new Set(selected).size !== selected.length) throw new Error("Each source column can only be mapped once.");
+  if (!mapping.asset_code || !mapping.divisions) throw new PlantImportValidationError("Map Asset ID and divisions before continuing.");
+  if (new Set(selected).size !== selected.length) throw new PlantImportValidationError("Each source column can only be mapped once. Choose a different column for each field.");
   for (const index of selected) {
     if (!register.columns.some((column) => String(column.index) === index && !column.ignored)) {
-      throw new Error("Ignored or unknown columns cannot be imported.");
+      throw new PlantImportValidationError("Ignored or unknown columns cannot be imported. Choose a named column instead.");
     }
   }
   for (const [field, index] of Object.entries(mapping)) {
     const column = register.columns.find((item) => String(item.index) === index);
     if (column?.name.toLowerCase() === "machine" && !["machine_reg", "serial_number"].includes(field)) {
-      throw new Error("Machine can only be mapped to registration or serial number.");
+      throw new PlantImportValidationError("Machine can only be mapped to registration or serial number.");
     }
   }
   const regionColumn = register.columns.find((column) => String(column.index) === mapping.divisions);
@@ -311,9 +312,9 @@ export function mapPlantRegister(register, mapping, regions = {}) {
     if (importFields.every((field) => !result[field]) && !errors.length) continue;
     if (errors.length) result.input_errors = errors;
     rows.push(result);
-    if (rows.length > MAX_IMPORT_ROWS) throw new Error(`Use no more than ${MAX_IMPORT_ROWS} data rows.`);
+    if (rows.length > MAX_IMPORT_ROWS) throw new PlantImportValidationError(`Use no more than ${MAX_IMPORT_ROWS} data rows.`);
   }
-  if (!rows.length) throw new Error("The selected columns contain no records.");
+  if (!rows.length) throw new PlantImportValidationError("The selected columns contain no records. Check the worksheet and column mappings.");
   return rows;
 }
 
@@ -357,9 +358,9 @@ export function applyMachineValueDecisions(rows, choices) {
     const choice = choices[row.row_number];
     if (!choice) return row;
     if (!["serial", "registration"].includes(choice) || !groupedMachineValueRows([row]).length) {
-      throw new Error(`Row ${row.row_number} is not available for grouped machine value review.`);
+      throw new PlantImportValidationError(`Row ${row.row_number} is not available for grouped machine value review. Review it individually.`);
     }
-    if (choice === "serial" && row.serial_number) throw new Error(`Row ${row.row_number} already has a serial number. Review it individually.`);
+    if (choice === "serial" && row.serial_number) throw new PlantImportValidationError(`Row ${row.row_number} already has a serial number. Review it individually.`);
     return {
       ...row,
       serial_number: choice === "serial" ? row.machine_reg : row.serial_number,
@@ -373,7 +374,7 @@ export function applyMachineValueDecisions(rows, choices) {
 export async function readPlantWorkbook(file) {
   const register = await readPlantRegister(file);
   if (register.sheet.name !== "Plant Import" || headers.slice(0, 5).some((header, index) => register.columns[index]?.name !== header)) {
-    throw new Error("Invalid heading in template.");
+    throw new PlantImportValidationError("Invalid heading in template. Use the original template headings.");
   }
   return mapPlantRegister(register, register.mapping);
 }

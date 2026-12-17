@@ -128,6 +128,15 @@ back to review. Counts are based on the preview and are revalidated on saving.
 The final confirmation is a separate step, and no data is written while
 moving through the review screens.
 
+Known workbook and mapping problems include correction guidance; unexpected
+failures do not display raw technical errors. Failed previews retain the
+current review where possible. After an uncertain confirmation, check import
+history using the displayed import reference before explicitly retrying the
+same request or abandoning it. This is an import-history reference, not a
+correlated error-log reference; failures that cannot be traced through existing
+records do not display an invented error reference. No new diagnostic service,
+workbook logging or notification emails are added by this interface.
+
 New divisions become visible through the existing authenticated `divisions`
 read policy and appear in normal Maintenance division selectors and reports.
 Creation does not add `user_divisions` assignments or change any user's access;

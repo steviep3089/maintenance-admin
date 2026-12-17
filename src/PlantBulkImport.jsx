@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { supabase } from "./supabaseClient";
 import { applyMachineValueDecisions, columnSamples, downloadBlob, groupedMachineValueRows, groupedNumericAssetIds, makeErrorReport, makePlantTemplate, makeReconciliationReport, makeReconciliationWorkbook, mappedValueGroups, normalizePlantTypeName, readPlantRegister, mapPlantRegister, summarizeReconciliation } from "./plantImportWorkbook";
 import { confirmationSummary, exclusionReasons, hasInvalidEdit, isExcluded as excluded, machineryIssues, machineryStatus } from "./plantImportReview";
+import { confirmationErrorMessage, PlantImportValidationError, plantImportErrorMessage } from "./plantImportErrors";
 import "./PlantBulkImport.css";
 
 const buttonStyle = { padding: "9px 14px", borderRadius: 6, border: "1px solid #cbd5e1", cursor: "pointer" };
@@ -352,7 +353,7 @@ export function PlantAuditHistory({ assetId, withAuthRetry }) {
       if (!Array.isArray(data)) throw new Error("Invalid audit history response.");
       setHistory(data);
     } catch (error) {
-      setErrorMessage(`Error loading audit history: ${error.message}`);
+      setErrorMessage(plantImportErrorMessage(error, "load the change history"));
     } finally { setBusy(false); }
   }
 
@@ -379,14 +380,20 @@ function ImportReport({ history }) {
     try {
       downloadBlob(await makeReconciliationWorkbook(history), `plant-reconciliation-${history.reference}.xlsx`,
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
-    } catch (error) { setErrorMessage(`Error creating Excel report: ${error.message}`); }
+    } catch (error) { setErrorMessage(plantImportErrorMessage(error, "create the Excel report")); }
+  }
+  function downloadCsv() {
+    setErrorMessage("");
+    try {
+      downloadBlob(makeReconciliationReport(history.report, null, null, history.reconciliation),
+        `plant-reconciliation-${history.reference}.csv`, "text/csv;charset=utf-8");
+    } catch (error) { setErrorMessage(plantImportErrorMessage(error, "create the CSV report")); }
   }
   return <div>
     <p>{history.occurred_at} — administrator {history.actor_id} — reference {history.reference}</p>
     <p>Reviewed: {summary.reviewed} | Created: {summary.created} | Updated: {summary.updated} | Additional divisions: {summary.divisions} |
       Exact duplicates skipped: {summary.duplicates} | Excluded: {summary.excluded} | Disregarded fields: {summary.disregarded} | Retained fields: {summary.retained}</p>
-    <button type="button" style={buttonStyle} onClick={() =>     downloadBlob(makeReconciliationReport(history.report, null, null, history.reconciliation),
-      `plant-reconciliation-${history.reference}.csv`, "text/csv;charset=utf-8")}>Download CSV</button>{" "}
+    <button type="button" style={buttonStyle} onClick={downloadCsv}>Download CSV</button>{" "}
     <button type="button" style={buttonStyle} onClick={downloadExcel}>Download Excel</button>
     {errorMessage && <p role="status">{errorMessage}</p>}
     {history.reconciliation && <details>
@@ -435,7 +442,7 @@ function PlantImportHistory({ withAuthRetry }) {
         (entry.reconciliation != null && typeof entry.reconciliation !== "object"))) throw new Error("Invalid import history response.");
       setItems(data);
       setOffset(nextOffset);
-    } catch (error) { setErrorMessage(`Error loading import history: ${error.message}`); }
+    } catch (error) { setErrorMessage(plantImportErrorMessage(error, "load import history")); }
     finally { setBusy(false); }
   }
   return <section aria-label="Plant import history">
@@ -487,8 +494,8 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
       if (typeof request.reference !== "string" || typeof request.actor !== "string" || !Array.isArray(request.rows) ||
         (request.reconciliation != null && typeof request.reconciliation !== "object")) throw new Error("Invalid saved confirmation");
       return request;
-    } catch (error) {
-      return { error: `Cannot recover the pending confirmation: ${error.message}. Check import history before clearing browser session data.` };
+    } catch {
+      return { error: "We couldn't recover the pending import. Check import history and contact your system administrator before clearing browser session data." };
     }
   });
   const confirming = useRef(false);
@@ -536,10 +543,10 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
         supabase.from("divisions").select("id, name").order("name", { ascending: true })
       );
       if (error) throw error;
-      if (!data?.length) throw new Error("Divisions are unavailable. Try again before downloading.");
+      if (!data?.length) throw new PlantImportValidationError("No divisions are available. Contact your system administrator before downloading the template.");
       downloadBlob(await makePlantTemplate(data), "plant-import-template.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
     } catch (error) {
-      setMessage(`Error creating template: ${error.message}`);
+      setMessage(plantImportErrorMessage(error, "create the template"));
     } finally { setBusy(false); }
   }
 
@@ -601,12 +608,13 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
   async function previewImport() {
     setBusy(true);
     setMessage("");
-    setRows([]);
-    setPreview(null);
-    setReport(null);
     try {
-      if (!file) throw new Error("Choose a completed template first.");
+      if (!file) throw new PlantImportValidationError("Choose a completed workbook first.");
       const loaded = await readPlantRegister(file);
+      setRows([]);
+      setPreview(null);
+      setDecisions({});
+      setReport(null);
       setRegister(loaded);
       setMapping(loaded.mapping);
       setSheetReviewed(loaded.sheetNames.length === 1 || loaded.sheet.name === "Plant Import");
@@ -616,7 +624,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
       setAuditReconciliation({ regions: [], suppliers: [], plant_types: [] });
       setStage(2);
     } catch (error) {
-      setMessage(`Error preparing preview: ${error.message}`);
+      setMessage(plantImportErrorMessage(error, "read the workbook"));
     } finally { setBusy(false); }
   }
 
@@ -633,18 +641,18 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
       setEntityPlan({ regions: [], suppliers: [], plant_types: [] });
       setAuditReconciliation({ regions: [], suppliers: [], plant_types: [] });
     } catch (error) {
-      setMessage(`Error reading worksheet: ${error.message}`);
+      setMessage(plantImportErrorMessage(error, "read the worksheet"));
     } finally { setBusy(false); }
   }
 
   function openReconciliation() {
     setMessage("");
     try {
-      if (!sheetReviewed) throw new Error("Select the worksheet to import.");
-      if (!mapping.asset_code || !mapping.divisions) throw new Error("Map Asset ID and divisions / region before continuing.");
+      if (!sheetReviewed) throw new PlantImportValidationError("Select the worksheet to import.");
+      if (!mapping.asset_code || !mapping.divisions) throw new PlantImportValidationError("Map Asset ID and divisions / region before continuing.");
       const machine = register.columns.find((column) => column.name.toLowerCase() === "machine");
       if (machine && !machineReviewed) {
-        throw new Error("Review the Machine column and confirm its mapping or intentional exclusion.");
+        throw new PlantImportValidationError("Review the Machine column and confirm its mapping or intentional exclusion.");
       }
       const sourceRegions = Object.fromEntries(mappedValueGroups(register, mapping, "divisions").map((item) => [item.name, item.name]));
       const parsed = mapPlantRegister(register, mapping, sourceRegions);
@@ -654,7 +662,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
       }
       setStage(3);
     } catch (error) {
-      setMessage(`Error preparing reconciliation: ${error.message}`);
+      setMessage(plantImportErrorMessage(error, "prepare the reconciliation"));
     }
   }
 
@@ -700,23 +708,22 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
         };
         return assetRow;
       });
-      setAuditReconciliation(auditPlan);
       await preparePreview(parsed, auditPlan);
+      setAuditReconciliation(auditPlan);
       setStage(4);
     } catch (error) {
-      setMessage(`Error preparing preview: ${error.message}`);
+      setMessage(plantImportErrorMessage(error, "prepare the preview"));
     } finally { setBusy(false); }
   }
 
   async function compareCandidate(rowNumber, assetCode) {
     setBusy(true);
     setMessage("");
-    setPreview(null);
     try {
       await preparePreview(rows.map((row) => row.row_number === rowNumber ? { ...row, asset_code: assetCode } : row));
       setMessage("Candidate selected for comparison. Changed rows have been reset; review them again.");
     } catch (error) {
-      setMessage(`Error comparing candidate: ${error.message}. Prepare the preview again.`);
+      setMessage(plantImportErrorMessage(error, "compare the selected machinery"));
     } finally { setBusy(false); }
   }
 
@@ -732,7 +739,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
       }));
       setMessage("Values confirmed. Changed rows have been reset; review them again.");
     } catch (error) {
-      setMessage(`Error refreshing preview: ${error.message}. Prepare the preview again.`);
+      setMessage(plantImportErrorMessage(error, "refresh the preview"));
     } finally { setBusy(false); }
   }
 
@@ -748,7 +755,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
       await preparePreview(updated);
       setMessage(`Accepted ${groupedNumericIds.length} displayed numeric Asset ID value(s). Other row errors remain; changed rows have been reset.`);
     } catch (error) {
-      setMessage(`Error accepting numeric identifiers: ${error.message}. Prepare the preview again.`);
+      setMessage(plantImportErrorMessage(error, "accept the numeric Asset IDs"));
     } finally { setBusy(false); }
   }
 
@@ -763,7 +770,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
       await preparePreview(updated);
       setMessage(`Reviewed ${chosen.length} machine value(s). Other row errors remain.`);
     } catch (error) {
-      setMessage(`Error reviewing machine values: ${error.message}`);
+      setMessage(plantImportErrorMessage(error, "review the machine values"));
     } finally { setBusy(false); }
   }
 
@@ -806,45 +813,48 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
       return;
     }
     confirming.current = true;
-    const requestRows = pending ? [] : preview.map((row) => {
-      const decision = decisions[row.row_number];
-      const included = !excluded(row) && decision?.enabled;
-      const requestRow = {
-        ...sourceByNumber.get(row.row_number),
-        action: included ? (row.existing ? "update" : "create") : "exclude",
-        ...(row.existing && row.existing_asset?.is_active
-          ? { expected: row.existing_asset, fields: decision.fields, add_divisions: decision.add_divisions } : {}),
-      };
-      if (requestRow.action === "update") {
-        if (!decision.add_divisions) requestRow.divisions = row.existing_asset.division_names.join(", ");
-        for (const field of ["supplier", "plant_type"]) {
-          const fieldDecision = decision.fields[field];
-          if (fieldDecision.action === "retain" || fieldDecision.action === "disregard") {
-            requestRow[field] = row.existing_asset[field] || "";
-          } else if (fieldDecision.action === "edit") {
-            requestRow[field] = fieldDecision.value.trim();
-          }
-        }
-      }
-      return requestRow;
-    });
-    const confirmedReconciliation = pending?.reconciliation || markAppliedCreations(auditReconciliation, requestRows);
-    const request = pending || {
-      reference: crypto.randomUUID(),
-      reconciliation: confirmedReconciliation,
-      rows: requestRows,
-    };
     setBusy(true);
     setMessage("");
+    let request = pending;
+    let submitted = !!pending;
     try {
+      const requestRows = pending ? [] : preview.map((row) => {
+        const decision = decisions[row.row_number];
+        const included = !excluded(row) && decision?.enabled;
+        const requestRow = {
+          ...sourceByNumber.get(row.row_number),
+          action: included ? (row.existing ? "update" : "create") : "exclude",
+          ...(row.existing && row.existing_asset?.is_active
+            ? { expected: row.existing_asset, fields: decision.fields, add_divisions: decision.add_divisions } : {}),
+        };
+        if (requestRow.action === "update") {
+          if (!decision.add_divisions) requestRow.divisions = row.existing_asset.division_names.join(", ");
+          for (const field of ["supplier", "plant_type"]) {
+            const fieldDecision = decision.fields[field];
+            if (fieldDecision.action === "retain" || fieldDecision.action === "disregard") {
+              requestRow[field] = row.existing_asset[field] || "";
+            } else if (fieldDecision.action === "edit") {
+              requestRow[field] = fieldDecision.value.trim();
+            }
+          }
+        }
+        return requestRow;
+      });
+      const confirmedReconciliation = pending?.reconciliation || markAppliedCreations(auditReconciliation, requestRows);
+      request = pending || {
+        reference: crypto.randomUUID(),
+        reconciliation: confirmedReconciliation,
+        rows: requestRows,
+      };
       const { data: identity, error: identityError } = await supabase.auth.getUser();
       if (identityError) throw identityError;
-      if (!identity?.user?.id) throw new Error("A signed-in administrator is required.");
-      if (request.actor && request.actor !== identity.user.id) throw new Error("The pending confirmation belongs to another administrator.");
+      if (!identity?.user?.id) throw new PlantImportValidationError("Your administrator session is unavailable. Sign in again and check import history before retrying.");
+      if (request.actor && request.actor !== identity.user.id) throw new PlantImportValidationError("Sign in as the administrator who started this import. Check import history before abandoning the retry.");
       request.actor = identity.user.id;
       sessionStorage.setItem(pendingKey, JSON.stringify(request));
       setPending(request);
       request.reconciliation = request.reconciliation || { regions: [], suppliers: [], plant_types: [] };
+      submitted = true;
       const { data, error } = await supabase.rpc("confirm_plant_import_reconciled", {
         p_reference: request.reference, p_rows: request.rows, p_reconciliation: request.reconciliation,
       });
@@ -854,14 +864,18 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
         reference: request.reference, occurred_at: data[0].recorded_at, actor_id: data[0].actor_id,
         report: data, reconciliation: request.reconciliation,
       });
-      sessionStorage.removeItem(pendingKey);
-      setPending(null);
-      reset();
-      setMessage(`Reviewed ${data.length} row(s). The report is saved in import history.`);
+      let cleanupFailed = false;
+      try { sessionStorage.removeItem(pendingKey); }
+      catch { cleanupFailed = true; }
+      if (!cleanupFailed) { setPending(null); reset(); }
+      let resultMessage = cleanupFailed
+        ? `Import completed, but the saved retry could not be cleared. Check import history and contact your system administrator. Import reference: ${request.reference}.`
+        : `Reviewed ${data.length} row(s). The report is saved in import history.`;
       try { await onImported(); }
-      catch (error) { setMessage(`Reconciliation completed, but refreshing the plant list failed: ${error.message}. Reload the page.`); }
+      catch { resultMessage += " The plant list could not be refreshed. Reload the page; if the problem continues, contact your system administrator."; }
+      setMessage(resultMessage);
     } catch (error) {
-      setMessage(`Reconciliation not confirmed: ${error.message}. Retry the same request or check import history before abandoning it.`);
+      setMessage(confirmationErrorMessage(error, request?.reference, submitted));
     } finally { confirming.current = false; setBusy(false); }
   }
 
@@ -927,6 +941,14 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
     scrollToRow.current = rowNumber;
     setStage(4);
   }
+  function downloadErrors() {
+    setMessage("");
+    try {
+      downloadBlob(makeErrorReport(preview.filter(excluded)), "plant-import-errors.csv", "text/csv;charset=utf-8");
+    } catch (error) {
+      setMessage(plantImportErrorMessage(error, "create the error report"));
+    }
+  }
   const locked = busy || !!pending;
   return (
     <section aria-labelledby="plant-import-heading" className="plant-import">
@@ -962,7 +984,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
         <button type="button" className="plant-btn plant-btn-link" onClick={() => {
           if (pending && !window.confirm("The previous confirmation may have completed. Check import history before abandoning its retry. Continue?")) return;
           try { sessionStorage.removeItem(pendingKey); reset(); setPending(null); setMessage(""); }
-          catch (error) { setMessage(`Cannot clear the pending confirmation: ${error.message}`); }
+          catch { setMessage("The saved retry could not be cleared. Check import history and contact your system administrator."); }
         }} disabled={busy}>{pending ? "Abandon retry (check history first)" : "Cancel import"}</button></div>}
       {pending && !preview && <p role="status">{pending.error || `An interrupted confirmation is ready to retry with reference ${pending.reference}.`}</p>}
       {pending && !preview && !pending.error && <button type="button" style={buttonStyle} disabled={busy} onClick={confirmImport}>Retry same confirmation</button>}
@@ -1105,7 +1127,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
                 {hasInvalidEdit(row, decision) && <p className="plant-import-error">A populated field cannot be replaced with a blank value. Retain it or enter a replacement.</p>}
                 {excluded(row) && source && <ReviewInputErrors key={row.row_number} source={source} disabled={locked} onReview={(values) => reviewInput(row.row_number, values)} />}
                 {matches.length > 0 && <div>
-                  <p>Possible matching machinery or spelling mistake. Check carefully before creating a new record or selecting one to compare. Selecting a candidate refreshes the preview and resets all earlier choices.</p>
+                  <p>Possible matching machinery or spelling mistake. Check carefully before creating a new record or selecting one to compare. Changed rows will need reviewing again.</p>
                   {matches.map((asset) => <button key={asset.id} type="button" disabled={locked} style={{ ...buttonStyle, marginRight: 8, marginBottom: 6 }} onClick={() => compareCandidate(row.row_number, asset.asset_code)}>Compare with {asset.asset_code} — {asset.display_name}</button>)}
                 </div>}
                 {row.warnings.some((warning) => /^Potential duplicate (serial number|registration)/i.test(warning)) &&
@@ -1156,7 +1178,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
             <button type="button" className="plant-btn plant-btn-secondary" disabled={currentMachinePage + 1 >= machineryPageCount} onClick={() => setMachinePage(currentMachinePage + 1)}>Next</button>
           </div>
           <div className="plant-import-footer"><div><button type="button" className="plant-btn plant-btn-secondary" disabled={locked} onClick={() => setStage(3)}>Back to decisions</button>{" "}
-            <button type="button" className="plant-btn plant-btn-secondary" disabled={busy || !preview.some(excluded)} onClick={() => downloadBlob(makeErrorReport(preview.filter(excluded)), "plant-import-errors.csv", "text/csv;charset=utf-8")}>Download errors</button></div>
+            <button type="button" className="plant-btn plant-btn-secondary" disabled={busy || !preview.some(excluded)} onClick={downloadErrors}>Download errors</button></div>
             <button type="button" className="plant-btn plant-btn-primary" disabled={busy} onClick={() => {
               const invalid = preview.find((row) => hasInvalidEdit(row, decisions[row.row_number]));
               if (invalid) {

@@ -42,4 +42,18 @@ Purpose: Provide concise, actionable guidance for AI coding agents working on th
   - Run `npm run dev` to test UI interactions; open console to see auth event logs (the app logs `Auth event:` in console).
   - If editing auth flows, ensure `onAuthStateChange` handling still sets correct `view` and calls `loadRoleForSession`.
 
+## UI error-handling principle
+
+- Give users specific corrective actions for known validation problems. For
+  technical failures, use concise retry or administrator-contact guidance;
+  never show raw database errors, SQL, stack traces or sensitive system data.
+- Preserve entered data and review decisions wherever possible. Do not
+  automatically retry writes that might duplicate work; handle uncertain
+  outcomes explicitly and use existing idempotency mechanisms.
+- Keep diagnostics in appropriately restricted logs without workbook contents,
+  credentials or unnecessary personal data. Show a reference only when it can
+  be correlated with existing diagnostic information; do not invent one.
+- Avoid automatic notification emails. Test actionable validation, redaction,
+  uncertain write outcomes and state preservation for changed workflows.
+
 If anything here is unclear or you want the repo to remove the "remember password" feature now, tell me and I will apply the change in `src/App.jsx` (recommended: stop storing `admin_savedPassword` and remove the checkbox).
