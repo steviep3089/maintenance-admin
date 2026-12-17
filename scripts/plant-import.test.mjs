@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import ExcelJS from "exceljs-hardened";
 import { PGlite } from "@electric-sql/pglite";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
-import { makePlantTemplate, readPlantWorkbook, makeErrorReport, makeReconciliationReport, makeReconciliationWorkbook, summarizeReconciliation } from "../src/plantImportWorkbook.js";
+import { columnSamples, groupedNumericAssetIds, mappedValueGroups, normalizePlantTypeName, makePlantTemplate, readPlantWorkbook, readPlantRegister, mapPlantRegister, regionValues, makeErrorReport, makeReconciliationReport, makeReconciliationWorkbook, summarizeReconciliation } from "../src/plantImportWorkbook.js";
 
 const divisions = [{ name: "Midlands" }, { name: "North" }, { name: "South" }];
 const asFile = (bytes, name = "plant.xlsx") => new File([bytes], name);
@@ -38,7 +38,7 @@ test("template round-trips text identifiers and never imports guide examples", a
   assert.deepEqual(workbook.worksheets.map((sheet) => sheet.name), ["Plant Import", "Guide"]);
   const sheet = workbook.getWorksheet("Plant Import");
   assert.equal(sheet.getRow(1).getCell(1).numFmt, "@");
-  for (let column = 1; column <= 5; column++) {
+  for (let column = 1; column <= 7; column++) {
     assert.match(sheet.getRow(1).getCell(column).note, /Mandatory|Optional/);
     assert.equal(sheet.getColumn(column).numFmt, "@");
   }
@@ -54,6 +54,93 @@ test("template round-trips text identifiers and never imports guide examples", a
   assert.equal(rows[0].asset_code, "000724");
   assert.equal(rows[0].serial_number, "0005729");
   assert.equal(rows[0].divisions, "Midlands, North, South");
+});
+
+test("register mapping ignores gang data and requires explicit region and Machine choices", async () => {
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet("Register");
+  sheet.addRow(["Asset ID", "Supplier", "Plant", "Plant Description", "Machine", "Region", "Gang", "", "Business", "Order Type"]);
+  sheet.addRow(["CSS1003", "Internal", "Roller", "Roller", "0005729", "North West", "PRIVATE-GANG", "PRIVATE-UNNAMED", "PRIVATE-BUSINESS", "PRIVATE-ORDER"]);
+  const register = await readPlantRegister(asFile(await workbook.xlsx.writeBuffer()));
+  assert.equal(register.mapping.machine_reg, "");
+  assert.deepEqual(regionValues(register, register.mapping), ["North West"]);
+  assert.deepEqual(columnSamples(register, "5"), ["0005729"]);
+  assert.deepEqual(columnSamples(register, "7"), []);
+  const unassigned = mapPlantRegister(register, register.mapping);
+  assert.match(unassigned[0].input_errors[0].message, /Unmapped region/);
+  const mapping = { ...register.mapping, serial_number: "5" };
+  const rows = mapPlantRegister(register, mapping, { "North West": "North" });
+  assert.deepEqual(mappedValueGroups(register, register.mapping, "divisions"), [{ name: "North West", count: 1 }]);
+  assert.equal(rows[0].asset_code, "CSS1003");
+  assert.equal(rows[0].supplier, "Internal");
+  assert.equal(rows[0].plant_type, "Roller");
+  assert.equal(rows[0].serial_number, "0005729");
+  assert.equal(rows[0].divisions, "North");
+  assert.doesNotMatch(JSON.stringify(rows), /PRIVATE/);
+  assert.throws(() => mapPlantRegister(register, { ...mapping, description: "7" }), /Ignored or unknown/);
+  assert.throws(() => mapPlantRegister(register, { ...mapping, description: "8" }), /Ignored or unknown/);
+  assert.throws(() => mapPlantRegister(register, { ...mapping, description: "5", serial_number: "" }), /Machine can only/);
+  sheet.getCell("G2").value = { formula: "1+1", result: 2 };
+  await assert.rejects(readPlantRegister(asFile(await workbook.xlsx.writeBuffer())), /formulas/);
+});
+
+test("plant type aliases normalize only formatting variants", () => {
+  for (const [incoming, catalog] of [
+    ["Vibrating_Plate", "Vibrating Plate"],
+    ["Tanker_Bowser", "Tanker / Bowser"],
+    ["Other_Plant", "Other Plant"],
+  ]) assert.equal(normalizePlantTypeName(incoming), normalizePlantTypeName(catalog));
+  assert.notEqual(normalizePlantTypeName("Surveying_Equipment"), normalizePlantTypeName("Other Plant"));
+});
+
+test("long machine registration values require registration-versus-serial review", async () => {
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet("Register");
+  sheet.addRow(["Asset ID", "Machine Reg", "Divisions"]);
+  sheet.addRow(["ASSET-1", "12345678", "North"]);
+  const register = await readPlantRegister(asFile(await workbook.xlsx.writeBuffer()));
+  const rows = mapPlantRegister(register, register.mapping);
+  assert.equal(rows[0].machine_reg, "12345678");
+  assert.match(rows[0].input_errors[0].message, /may be a serial number/);
+});
+
+test("blank and ignored-only rows do not count as machinery records", async () => {
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet("Register");
+  sheet.addRow(["Asset ID", "Region", "Gang"]);
+  sheet.addRow(["ONLY-RECORD", "North West", "Private"]);
+  sheet.getCell("C900").value = "Ignored only";
+  const register = await readPlantRegister(asFile(await workbook.xlsx.writeBuffer()));
+  const rows = mapPlantRegister(register, register.mapping, { "North West": "North" });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].asset_code, "ONLY-RECORD");
+});
+
+test("previously distributed five-column templates remain importable", async () => {
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet("Plant Import");
+  sheet.addRow(["Asset ID", "Plant Description", "Serial Number", "Machine Reg", "Divisions"]);
+  sheet.addRow(["000724", "Tandem roller", "0005729", "", "North, South"]);
+  const rows = await readPlantWorkbook(asFile(await workbook.xlsx.writeBuffer()));
+  assert.equal(rows[0].asset_code, "000724");
+  assert.equal(rows[0].serial_number, "0005729");
+  assert.equal(rows[0].divisions, "North, South");
+  assert.equal(rows[0].supplier, "");
+  assert.equal(rows[0].plant_type, "");
+});
+
+test("multiple worksheets can be selected without importing the Guide", async () => {
+  const workbook = new ExcelJS.Workbook();
+  for (const [name, id] of [["North register", "NORTH-1"], ["South register", "SOUTH-1"], ["Guide", "EXAMPLE"]]) {
+    const sheet = workbook.addWorksheet(name);
+    sheet.addRow(["Asset ID", "Divisions"]);
+    sheet.addRow([id, "North"]);
+  }
+  const file = asFile(await workbook.xlsx.writeBuffer());
+  const selected = await readPlantRegister(file, "South register");
+  assert.deepEqual(selected.sheetNames, ["North register", "South register"]);
+  assert.equal(mapPlantRegister(selected, selected.mapping)[0].asset_code, "SOUTH-1");
+  await assert.rejects(readPlantRegister(file, "Guide"), /no available import worksheet/);
 });
 
 test("crafted conditional formatting and defined names do not pollute Object.prototype", async () => {
@@ -82,8 +169,8 @@ test("crafted conditional formatting and defined names do not pollute Object.pro
   assert.deepEqual(Object.getOwnPropertyDescriptors(Object.prototype), before);
 });
 
-test("rejects formulas, numeric identifiers, bad headers and wrong file types", async () => {
-  for (const [value, expected] of [[{ formula: "1+1", result: 2 }, /formulas/], [724, /must be text/]]) {
+test("rejects formulas, bad headers and wrong file types", async () => {
+  for (const [value, expected] of [[{ formula: "1+1", result: 2 }, /formulas/]]) {
     const workbook = new ExcelJS.Workbook();
     await workbook.xlsx.load(await makePlantTemplate(divisions));
     workbook.getWorksheet("Plant Import").addRow([value, "", "", "", "North"]);
@@ -106,6 +193,54 @@ test("rejects formulas, numeric identifiers, bad headers and wrong file types", 
   await assert.rejects(readPlantWorkbook(asFile(bomb)), /allowed size/);
 });
 
+test("numeric identifiers retain supported formatting and uncertain cells are flagged per row", async () => {
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.load(await makePlantTemplate(divisions));
+  const sheet = workbook.getWorksheet("Plant Import");
+  sheet.addRow([217076, "Roller", 5729, "ABC 123", "North"]);
+  sheet.getCell("C2").numFmt = "0000000";
+  sheet.addRow([1083.0912, "Paver", null, 123, "South"]);
+  sheet.getCell("A3").numFmt = "0.0000";
+  sheet.addRow([1234567890123456, "Saw", null, null, "North"]);
+  sheet.addRow(["800089 - 213940", "Excavator", "00001", "62782 / 17543", "North"]);
+  sheet.addRow(["CSS1003", "Dumper", null, null, "South"]);
+  sheet.getCell("A6").numFmt = "0E+00";
+  sheet.getCell("C6").value = { text: "unsupported", hyperlink: "https://example.invalid" };
+  sheet.addRow([123456, "Tractor", 1083.0912, null, "North"]);
+  sheet.getCell("A7").numFmt = "0.00E+00";
+  sheet.getCell("C7").numFmt = "General";
+  const rows = await readPlantWorkbook(asFile(await workbook.xlsx.writeBuffer()));
+  assert.equal(rows[0].asset_code, "217076");
+  assert.equal(rows[0].input_errors[0].field, "asset_code");
+  assert.equal(rows[0].serial_number, "0005729");
+  assert.equal(rows[1].asset_code, "1083.0912");
+  assert.equal(rows[1].machine_reg, "123");
+  assert.equal(rows[1].input_errors[0].field, "machine_reg");
+  assert.equal(rows[2].asset_code, "1234567890123456");
+  assert.equal(rows[2].input_errors[0].field, "asset_code");
+  assert.equal(rows[3].asset_code, "800089 - 213940");
+  assert.equal(rows[3].machine_reg, "62782 / 17543");
+  assert.equal(rows[4].asset_code, "CSS1003");
+  assert.equal(rows[4].input_errors[0].field, "serial_number");
+  assert.equal(rows[5].asset_code, "123456");
+  assert.deepEqual(rows[5].input_errors.map((issue) => issue.field), ["asset_code", "serial_number"]);
+});
+
+test("grouped numeric Asset ID acceptance excludes values beyond Excel precision", async () => {
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet("Register");
+  sheet.addRow(["Asset ID", "Region"]);
+  sheet.addRow([217076, "North"]);
+  sheet.addRow([1083.0912, "North"]);
+  sheet.addRow([1234567890123456, "North"]);
+  const register = await readPlantRegister(asFile(await workbook.xlsx.writeBuffer()));
+  const rows = mapPlantRegister(register, register.mapping, { North: "North" });
+  assert.deepEqual(groupedNumericAssetIds(register, register.mapping, rows), [
+    { row_number: 2, value: "217076" },
+    { row_number: 3, value: "1083.0912" },
+  ]);
+});
+
 test("error report prevents spreadsheet formula injection", () => {
   const report = makeErrorReport([{ row_number: 2, asset_code: "=1+1", errors: [], warnings: [], existing: true, duplicate: false }]);
   assert.match(report, /"'=1\+1"/);
@@ -126,12 +261,19 @@ test("saved reconciliation exports include exclusions and safe Excel text", asyn
   ];
   assert.match(makeReconciliationReport(report), /"'=1\+1"/);
   assert.equal(summarizeReconciliation(report).retained, 1);
+  const reconciliation = {
+    regions: [{ source: "North West", affected_rows: 2, action: "create", new_name: "North West", applied: true,
+      suggested_name: null, suggestion_reason: "No similar spelling.", similar_matches: [] }],
+    suppliers: [], plant_types: [],
+  };
   const book = new ExcelJS.Workbook();
-  await book.xlsx.load(await makeReconciliationWorkbook({ reference: "ref", occurred_at: "2026-01-01", actor_id: "actor", report }));
+  await book.xlsx.load(await makeReconciliationWorkbook({ reference: "ref", occurred_at: "2026-01-01", actor_id: "actor", report, reconciliation }));
   const sheet = book.getWorksheet("Reconciliation report");
   assert.equal(sheet.getCell("B6").value, "=1+1");
   assert.equal(sheet.getCell("B6").formula, undefined);
   assert.match(sheet.getCell("L7").value, /Unknown division/);
+  assert.equal(book.getWorksheet("Structure reconciliation").getCell("B2").value, "North West");
+  assert.match(makeReconciliationReport(report, null, null, reconciliation), /North West/);
 });
 
 test("unique-index migration fails without changing existing case-colliding records", async () => {
@@ -171,6 +313,43 @@ test("non-superuser deployment removes default grants after function ownership t
   await db.close();
 });
 
+test("register migration and rollback work for a non-superuser deployment role", async () => {
+  const db = new PGlite();
+  await db.exec(`
+    create role anon; create role authenticated; create role service_role;
+    create role plant_deployer createrole;
+    grant authenticated to plant_deployer with admin option;
+    alter schema public owner to plant_deployer;
+    create schema auth authorization plant_deployer;
+    set role plant_deployer;
+    create function auth.uid() returns uuid language sql stable as $$ select null::uuid $$;
+    grant usage on schema auth to authenticated;
+    grant execute on function auth.uid() to authenticated;
+    create table public.user_roles (user_id uuid, role text);
+    create table public.divisions (id uuid primary key, name text);
+    create table public.plant_assets (id uuid primary key default gen_random_uuid(), asset_code text unique,
+      display_name text, serial_number text, machine_reg text, division_id uuid, is_active boolean);
+    create table public.plant_asset_divisions (asset_id uuid, division_id uuid);
+    create function public.get_maintenance_status() returns table(enabled boolean, is_super_user boolean)
+      language sql as $$ select false, false $$;
+    grant select on public.user_roles, public.divisions, public.plant_assets, public.plant_asset_divisions to authenticated;
+    grant insert, update on public.plant_assets to authenticated;
+    grant insert on public.plant_asset_divisions to authenticated;
+    alter default privileges in schema public grant execute on functions to anon, authenticated, service_role;
+    alter default privileges in schema public grant all on tables to anon, authenticated, service_role;
+  `);
+  for (const name of ["20261216_plant_import.sql", "20261216_plant_reconciliation.sql",
+    "20261217_plant_register_fields.sql", "20261217_plant_register_fields_rollback.sql"]) {
+    await db.exec(await readFile(new URL(`../supabase/sql/plant-import/${name}`, import.meta.url), "utf8"));
+  }
+  const grants = (await db.query(`select
+    has_function_privilege('anon', 'public.confirm_plant_import(uuid,jsonb)', 'execute') as anon_confirm,
+    has_table_privilege('anon', 'public.plant_suppliers', 'select') as anon_catalog,
+    has_function_privilege('authenticated', 'public.reconcile_plant_import(jsonb,uuid)', 'execute') as internal_call`)).rows[0];
+  assert.deepEqual(grants, { anon_confirm: false, anon_catalog: false, internal_call: false });
+  await db.close();
+});
+
 test("database preview and atomic import enforce authorization and reject repeated imports", async () => {
   const db = new PGlite();
   const admin = "00000000-0000-4000-8000-000000000001";
@@ -186,7 +365,8 @@ test("database preview and atomic import enforce authorization and reject repeat
     grant usage on schema auth to authenticated;
     grant execute on function auth.uid() to authenticated;
     create table public.user_roles (user_id uuid, role text);
-    create table public.divisions (id uuid primary key, name text unique not null);
+    create table public.divisions (id uuid primary key default gen_random_uuid(), name text unique not null);
+    create table public.user_divisions (user_id uuid, division_id uuid);
     create table public.plant_assets (id uuid primary key default gen_random_uuid(), asset_code text unique not null,
       display_name text, serial_number text, machine_reg text, division_id uuid not null references public.divisions,
       is_active boolean not null default true);
@@ -196,12 +376,17 @@ test("database preview and atomic import enforce authorization and reject repeat
     insert into public.test_maintenance values (false, false);
     create function public.get_maintenance_status() returns table(enabled boolean, is_super_user boolean)
       language sql security definer as $$ select enabled, is_super_user from public.test_maintenance $$;
-    grant select on public.user_roles, public.divisions, public.plant_assets, public.plant_asset_divisions to authenticated;
+    grant select, insert on public.divisions to authenticated;
+    grant select on public.user_roles, public.user_divisions, public.plant_assets, public.plant_asset_divisions to authenticated;
     grant update on public.divisions to authenticated;
     grant insert, update on public.plant_assets to authenticated;
     grant insert, delete on public.plant_asset_divisions to authenticated;
     alter table public.plant_assets enable row level security;
     alter table public.plant_asset_divisions enable row level security;
+    alter table public.divisions enable row level security;
+    create policy divisions_read on public.divisions for select to authenticated using (true);
+    create policy divisions_admin_insert on public.divisions for insert to authenticated with check
+      (exists(select 1 from public.user_roles where user_id=auth.uid() and role='admin'));
     create policy active_read on public.plant_assets for select to authenticated using (is_active);
     create policy mapping_read on public.plant_asset_divisions for select to authenticated using (true);
     create policy plant_write on public.plant_assets for insert to authenticated with check
@@ -218,6 +403,7 @@ test("database preview and atomic import enforce authorization and reject repeat
   `);
   await db.exec(await readFile(new URL("../supabase/sql/plant-import/20261216_plant_import.sql", import.meta.url), "utf8"));
   await db.exec(await readFile(new URL("../supabase/sql/plant-import/20261216_plant_reconciliation.sql", import.meta.url), "utf8"));
+  await db.exec(await readFile(new URL("../supabase/sql/plant-import/20261217_plant_register_fields.sql", import.meta.url), "utf8"));
   const row = (code, divs = "North, South") => ({ row_number: 2, asset_code: code, description: "", serial_number: "00005", machine_reg: "", divisions: divs });
   const query = async (name, rows) => {
     if (name !== "reconcile_plant_import" && name !== "import_plant_batch") {
@@ -228,17 +414,27 @@ test("database preview and atomic import enforce authorization and reject repeat
     if (name === "import_plant_batch") response.rows[0].result = response.rows[0].result.length;
     return response;
   };
+  const confirmReconciled = (reference, rows, reconciliation) => db.query(
+    "select public.confirm_plant_import_reconciled($1::uuid, $2::jsonb, $3::jsonb) as result",
+    [reference, JSON.stringify(rows), JSON.stringify(reconciliation)],
+  );
   await db.exec("set role service_role");
   await assert.rejects(query("preview_plant_import", [row("00001")]), /permission denied/);
   await assert.rejects(query("import_plant_batch", [row("00001")]), /permission denied/);
   await assert.rejects(query("reconcile_plant_import", [row("00001")]), /permission denied/);
+  await assert.rejects(confirmReconciled(randomUUID(), [row("00001")], { regions: [], suppliers: [], plant_types: [] }), /permission denied/);
   await db.exec("reset role");
   await db.exec("set role anon");
   await assert.rejects(db.query("select * from public.plant_import_history"), /permission denied/);
+  await assert.rejects(db.query("select * from public.plant_suppliers"), /permission denied/);
   await assert.rejects(query("reconcile_plant_import", [row("00001")]), /permission denied/);
+  await assert.rejects(confirmReconciled(randomUUID(), [row("00001")], { regions: [], suppliers: [], plant_types: [] }), /permission denied/);
   await db.exec("reset role");
   await db.exec(`set role authenticated; set request.jwt.claim.sub = '${user}';`);
   await assert.rejects(query("preview_plant_import", [row("00001")]), /Not authorised/);
+  await assert.rejects(confirmReconciled(randomUUID(), [row("00001")], { regions: [], suppliers: [], plant_types: [] }), /Not authorised/);
+  assert.equal((await db.query("select count(*)::int as n from public.plant_suppliers")).rows[0].n, 0);
+  await assert.rejects(db.query("insert into public.plant_suppliers(name) values ('Unauthorised')"), /row-level security/);
   await assert.rejects(query("import_plant_batch", [row("00001")]), /Not authorised/);
   await assert.rejects(query("reconcile_plant_import", [row("00001")]), /Not authorised/);
   await db.exec("reset role; update public.test_maintenance set enabled = true;");
@@ -248,6 +444,88 @@ test("database preview and atomic import enforce authorization and reject repeat
   await db.exec("reset role; update public.test_maintenance set enabled = false;");
   await db.exec(`set request.jwt.claim.sub = '${admin}';`);
   await db.exec("set role authenticated");
+  await assert.rejects(db.query("delete from public.plant_types"), /permission denied/);
+  await assert.rejects(db.query("update public.plant_suppliers set name='Changed'"), /permission denied/);
+  await db.query("insert into public.plant_suppliers(name) values ('Clee Hill Plant Ltd')");
+  await assert.rejects(db.query("insert into public.plant_suppliers(name) values ('clee hill plant ltd')"), /unique/);
+  await assert.rejects(db.query("insert into public.plant_types(name) values ('  Roller  ')"), /check constraint/);
+  const classified = { ...row("FLEX-001", "North"), supplier: "\t clee  hill plant ltd \t", plant_type: "\troller\t" };
+  let classifiedPreview = (await query("preview_plant_import", [classified])).rows[0].result[0];
+  assert.equal(classifiedPreview.supplier, "Clee Hill Plant Ltd");
+  assert.equal(classifiedPreview.plant_type, "Roller");
+  const typeAliasPreview = (await query("preview_plant_import", [
+    { ...row("ALIAS-001", "North"), plant_type: "Tanker_Bowser" },
+  ])).rows[0].result[0];
+  assert.equal(typeAliasPreview.plant_type, "Tanker / Bowser");
+  await assert.rejects(db.query("insert into public.plant_types(name) values ('Tanker_Bowser')"), /unique|duplicate/i);
+  const planned = {
+    regions: [{ source: "North West", affected_rows: 1, action: "create", target_name: null, new_name: "North West",
+      suggested_name: null, suggestion_reason: "No exact or close spelling match was found.", similar_matches: [],
+      similar_matches_reviewed: true, applied: true }],
+    suppliers: [{ source: "New Supplier", affected_rows: 1, action: "create", target_name: null, new_name: "New Supplier",
+      suggested_name: null, suggestion_reason: "No exact or close spelling match was found.", similar_matches: [],
+      similar_matches_reviewed: true, applied: true }],
+    plant_types: [{ source: "Tractair", affected_rows: 1, action: "create", target_name: null, new_name: "Tractair",
+      suggested_name: null, suggestion_reason: "No exact or close spelling match was found.", similar_matches: [],
+      similar_matches_reviewed: true, applied: true }],
+  };
+  const proposedRow = { ...row("NEW-REGION"), serial_number: "SER-REGION-001", divisions: "North West",
+    supplier: "New Supplier", plant_type: "Tractair", action: "create" };
+  const preCreationPreview = (await query("preview_plant_import", [proposedRow])).rows[0].result[0];
+  assert.match(preCreationPreview.errors.join(" "), /Unknown or ambiguous division/);
+  assert.equal((await db.query("select count(*)::int as n from public.divisions where name='North West'")).rows[0].n, 0);
+  const createdEntities = (await confirmReconciled(randomUUID(), [proposedRow], planned)).rows[0].result;
+  assert.equal(createdEntities[0].outcome, "created");
+  assert.equal((await db.query("select count(*)::int as n from public.divisions where name='North West'")).rows[0].n, 1);
+  assert.equal((await db.query("select count(*)::int as n from public.user_divisions")).rows[0].n, 0);
+  const createdHistory = (await db.query("select reconciliation from public.plant_import_history where reference=$1", [createdEntities[0].batch_id])).rows[0];
+  assert.equal(createdHistory.reconciliation.regions[0].new_name, "North West");
+  assert.equal(createdHistory.reconciliation.regions[0].applied, true);
+  assert.deepEqual((await confirmReconciled(createdEntities[0].batch_id, [proposedRow], planned)).rows[0].result, createdEntities);
+  assert.equal((await db.query("select count(*)::int as n from public.divisions where name='North West'")).rows[0].n, 1);
+  const nearMatch = { regions: [{ source: "Nort", affected_rows: 1, action: "create", target_name: null, new_name: "Nort",
+    suggested_name: "North", suggestion_reason: "Possible spelling variation.", similar_matches: ["North"],
+    similar_matches_reviewed: false, applied: true }], suppliers: [], plant_types: [] };
+  await assert.rejects(confirmReconciled(randomUUID(), [{ ...row("NEAR"), divisions: "Nort", action: "create" }], nearMatch), /Review possible spelling/);
+  assert.equal((await db.query("select count(*)::int as n from public.divisions where name='Nort'")).rows[0].n, 0);
+  const staleMatch = { ...nearMatch, regions: [{ ...nearMatch.regions[0], similar_matches: [] }] };
+  await assert.rejects(confirmReconciled(randomUUID(), [{ ...row("STALE"), divisions: "Nort", action: "create" }], staleMatch), /name conflicts changed/);
+  const created = (await query("reconcile_plant_import", [{ ...classified, action: "create" }])).rows[0].result[0];
+  assert.equal(created.after.supplier, "Clee Hill Plant Ltd");
+  assert.equal(created.after.plant_type, "Roller");
+  const classifiedStored = (await db.query("select supplier, plant_type from public.plant_assets where asset_code='FLEX-001'")).rows[0];
+  assert.deepEqual(classifiedStored, { supplier: "Clee Hill Plant Ltd", plant_type: "Roller" });
+  classifiedPreview = (await query("preview_plant_import", [{ ...classified, supplier: "Unknown" }])).rows[0].result[0];
+  assert.match(classifiedPreview.errors.join(" "), /Unknown supplier/);
+  const existingClassified = (await query("preview_plant_import", [classified])).rows[0].result[0].existing_asset;
+  const classificationDecisions = {
+    description: { action: "retain" }, serial_number: { action: "retain" }, machine_reg: { action: "retain" },
+    supplier: { action: "accept" }, plant_type: { action: "edit", value: "excavator" },
+  };
+  await assert.rejects(query("reconcile_plant_import", [{
+    ...classified, supplier: "", action: "update", expected: existingClassified, add_divisions: false, fields: classificationDecisions,
+  }]), /populated field cannot be replaced/);
+  const changedClassified = (await query("reconcile_plant_import", [{
+    ...classified, action: "update", expected: existingClassified, add_divisions: false, fields: classificationDecisions,
+  }])).rows[0].result[0];
+  assert.equal(changedClassified.before.plant_type, "Roller");
+  assert.equal(changedClassified.after.plant_type, "Excavator");
+  assert.equal(changedClassified.uploaded.supplier, "Clee Hill Plant Ltd");
+  const savedHistory = (await db.query("select request_rows, report from public.plant_import_history where reference=$1", [changedClassified.batch_id])).rows[0];
+  assert.equal(savedHistory.report[0].before.plant_type, "Roller");
+  assert.equal(savedHistory.report[0].after.plant_type, "Excavator");
+  assert.equal(savedHistory.report[0].uploaded.supplier, "Clee Hill Plant Ltd");
+  await assert.rejects(query("reconcile_plant_import", [{
+    ...row("REVIEW"), action: "create", input_errors: [{ field: "asset_code", message: "Check identifier" }],
+  }]), /invalid rows/);
+  const excludedReview = (await query("reconcile_plant_import", [{
+    ...row("REVIEW"), action: "exclude", input_errors: [{ field: "asset_code", message: "Check identifier" }],
+  }])).rows[0].result[0];
+  assert.match(excludedReview.reasons.join(" "), /Check identifier/);
+  await assert.rejects(query("reconcile_plant_import", [{ ...row("PRIVATE"), action: "exclude", gang: "must not be saved" }]), /Unexpected import data/);
+  await assert.rejects(query("reconcile_plant_import", [{
+    ...classified, action: "exclude", expected: { ...existingClassified, gang: "must not be saved" },
+  }]), /Unexpected import data/);
   await assert.rejects(db.query("select public.import_plant_batch($1::jsonb)", [JSON.stringify([row("NO-BYPASS")])]), /permission denied/);
   await assert.rejects(query("import_plant_batch", Array.from({ length: 1000 }, (_, index) => ({ ...row(`EXCESS-${index}`), row_number: index + 2 }))), /between 1 and 500/);
   let result = (await query("preview_plant_import", [row("existing"), { ...row("00001", "Unknown"), row_number: 3 }])).rows[0].result;
@@ -255,6 +533,15 @@ test("database preview and atomic import enforce authorization and reject repeat
   assert.match(result[1].errors.join(" "), /Unknown/);
   result = (await query("preview_plant_import", [row("00001"), { ...row("00001"), row_number: 3 }])).rows[0].result;
   assert.ok(result.every((item) => item.duplicate));
+  result = (await query("preview_plant_import", [
+    { ...row("CONFLICT"), description: "First machine", machine_reg: "AB12" },
+    { ...row("conflict"), row_number: 3, description: "Different machine", machine_reg: "CD34" },
+  ])).rows[0].result;
+  assert.ok(result.every((item) => item.duplicate));
+  await assert.rejects(query("reconcile_plant_import", [
+    { ...row("CONFLICT"), action: "create", description: "First machine", machine_reg: "AB12" },
+    { ...row("conflict"), row_number: 3, action: "create", description: "Different machine", machine_reg: "CD34" },
+  ]), /invalid rows/);
   await assert.rejects(query("preview_plant_import", [row("FIRST"), row("SECOND")]), /Duplicate spreadsheet row number/);
   result = (await query("preview_plant_import", [row("SYNTH"), { ...row("synth"), row_number: 3 }])).rows[0].result;
   assert.ok(result.every((item) => item.duplicate));
@@ -270,7 +557,7 @@ test("database preview and atomic import enforce authorization and reject repeat
   assert.equal((await query("import_plant_batch", [row("00001")])).rows[0].result, 1);
   await assert.rejects(db.query(`insert into public.plant_assets(asset_code,division_id) values (' 00001 ', $1)`, [north]), /unique constraint/);
   await assert.rejects(query("import_plant_batch", [row("00001")]), /preview it again/);
-  assert.equal((await db.query("select count(*)::int as n from public.plant_asset_divisions")).rows[0].n, 2);
+  assert.equal((await db.query("select count(*)::int as n from public.plant_asset_divisions m join public.plant_assets p on p.id=m.asset_id where p.asset_code='00001'")).rows[0].n, 2);
   const available = await db.query("select asset_code, serial_number, machine_reg from public.plant_assets where is_active and asset_code = '00001'");
   assert.deepEqual(available.rows, [{ asset_code: "00001", serial_number: "00005", machine_reg: null }]);
   const current = (await query("preview_plant_import", [row("00001")])).rows[0].result[0].existing_asset;
@@ -393,6 +680,10 @@ test("database preview and atomic import enforce authorization and reject repeat
   assert.equal((await db.query("select count(*)::int as n from public.plant_change_audit where after_data->>'asset_code' in ('SYNTH-ROLLBACK', 'SYNTH-FAIL')")).rows[0].n, 0);
   const deleted = (await db.query("delete from public.plant_assets where asset_code='00003' returning id")).rows[0].id;
   assert.ok((await db.query("select count(*)::int as n from public.plant_change_audit where asset_id=$1 and operation='DELETE'", [deleted])).rows[0].n > 0);
+  await db.exec(await readFile(new URL("../supabase/sql/plant-import/20261217_plant_register_fields_rollback.sql", import.meta.url), "utf8"));
+  assert.deepEqual((await db.query("select supplier, plant_type from public.plant_assets where asset_code='FLEX-001'")).rows[0],
+    { supplier: "Clee Hill Plant Ltd", plant_type: "Excavator" });
+  assert.equal((await db.query("select has_function_privilege('anon', 'public.confirm_plant_import(uuid,jsonb)', 'execute') as allowed")).rows[0].allowed, false);
   await db.exec(await readFile(new URL("../supabase/sql/plant-import/20261216_plant_reconciliation_rollback.sql", import.meta.url), "utf8"));
   assert.ok((await db.query("select count(*)::int as n from public.plant_change_audit")).rows[0].n > 0);
   assert.equal((await db.query("select count(*)::int as n from public.plant_import_history where reference=$1", [reference])).rows[0].n, 1);

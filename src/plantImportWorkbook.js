@@ -3,13 +3,15 @@ import { Unzip, UnzipInflate, strFromU8, zipSync } from "fflate";
 export const MAX_IMPORT_ROWS = 500;
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_EXPANDED_BYTES = 16 * 1024 * 1024;
-const headers = ["Asset ID", "Plant Description", "Serial Number", "Machine Reg", "Divisions"];
+const headers = ["Asset ID", "Plant Description", "Serial Number", "Machine Reg", "Divisions", "Supplier", "Plant Type"];
 const descriptions = [
   "Mandatory. Enter the asset identifier as text, including any leading zeros.",
   "Optional. If blank, the Asset ID is used as the description.",
   "Optional. Enter as text to preserve leading zeros.",
   "Optional. Enter the machine registration as text.",
   "Mandatory. Enter existing division names, separated by commas for multiple divisions.",
+  "Optional. Enter the supplier name.",
+  "Optional. Enter the plant type, independently of the description.",
 ];
 
 export async function makePlantTemplate(divisions) {
@@ -18,7 +20,7 @@ export async function makePlantTemplate(divisions) {
   workbook.creator = "Maintenance Portal";
   const sheet = workbook.addWorksheet("Plant Import", { views: [{ state: "frozen", ySplit: 1 }] });
   sheet.columns = headers.map((header, index) => ({
-    header, key: `column${index}`, width: [22, 32, 24, 22, 38][index], style: { numFmt: "@" },
+    header, key: `column${index}`, width: [22, 32, 24, 22, 38, 28, 24][index], style: { numFmt: "@" },
   }));
   sheet.getRow(1).height = 25;
   sheet.getRow(1).eachCell((cell, index) => {
@@ -27,18 +29,18 @@ export async function makePlantTemplate(divisions) {
     cell.alignment = { vertical: "middle" };
     cell.note = descriptions[index - 1];
   });
-  sheet.autoFilter = "A1:E1";
+  sheet.autoFilter = "A1:G1";
 
   const guide = workbook.addWorksheet("Guide");
   guide.columns = [{ width: 30 }, { width: 95 }];
   const rows = [
     ["Plant import guide", "Complete the Plant Import sheet only. This guide and its examples are never imported."],
     ["Required", "Asset ID and at least one existing division are required. The other fields are optional."],
-    ["Identifiers", "Keep Asset ID and Serial Number as text. Numeric cells may lose leading zeros and are rejected."],
+    ["Identifiers", "Prefer text for identifiers. Check numeric cells against the original: Excel may already have removed leading zeros or digits."],
     ["Multiple divisions", "Enter machinery on ONE row, separating existing division names with commas."],
-    ["Single division example", "000725 | Excavator | 0005730 | | Midlands"],
-    ["Multiple division example", "000724 | Tandem roller | 0005729 | | Midlands, North, South"],
-    ["Limits", "Use an .xlsx file up to 2 MB with no more than 500 data rows. Formulas are not allowed."],
+    ["Single division example", "000725 | Mini excavator | 0005730 | | Midlands | Internal | Excavator"],
+    ["Multiple division example", "000724 | Tandem roller | 0005729 | | Midlands, North, South | Clee Hill Plant Ltd | Roller"],
+    ["Limits", "Use an .xlsx file up to 2 MB with no more than 500 data rows within the first 1,000 worksheet rows. Formulas are not allowed."],
     ["Review", "Upload the completed workbook and review the preview. Existing machinery is changed only when explicitly selected and confirmed."],
     ["Available divisions", "Division names are listed below. No new divisions are created by import."],
     ...divisions.map((division) => [division.name, ""]),
@@ -107,7 +109,62 @@ function inspectZip(bytes) {
   return zipSync(contents, { level: 0 });
 }
 
-export async function readPlantWorkbook(file) {
+function decimalText(value) {
+  const text = String(value);
+  if (!/[eE]/.test(text)) return text;
+  const [, sign, whole, fraction = "", exponent] = text.match(/^(-?)(\d+)(?:\.(\d+))?e([+-]?\d+)$/i);
+  const digits = whole + fraction;
+  const point = whole.length + Number(exponent);
+  if (point <= 0) return `${sign}0.${"0".repeat(-point)}${digits}`;
+  if (point >= digits.length) return `${sign}${digits}${"0".repeat(point - digits.length)}`;
+  return `${sign}${digits.slice(0, point)}.${digits.slice(point)}`;
+}
+
+function importCell(cell, field, heading) {
+  if (cell.formula || cell.sharedFormula) throw new Error(`Row ${cell.row}: formulas are not allowed.`);
+  if (cell.value == null) return { value: "" };
+  if (typeof cell.value === "string") return { value: cell.value.trim() };
+  if (typeof cell.value !== "number" || !Number.isFinite(cell.value)) {
+    return { value: "", error: { field, message: `${heading} has an unsupported cell value; enter it as text.` } };
+  }
+  const value = cell.value;
+  const raw = decimalText(value);
+  const format = cell.numFmt || "General";
+  const simpleFormat = /^(0+)(?:\.(0+))?$/.exec(format);
+  let formatted = raw;
+  let unreliable = raw.replace(/[-.]/g, "").replace(/^0+/, "").length > 15 ||
+    format === "General" || format === "@";
+  if (simpleFormat) {
+    const decimals = simpleFormat[2]?.length || 0;
+    if (simpleFormat[1].length > 200 || decimals > 15 || Math.abs(value) >= 1e21) {
+      unreliable = true;
+    } else {
+      const fixed = value.toFixed(decimals);
+      if (Number(fixed) !== value) unreliable = true;
+      else {
+        const negative = fixed.startsWith("-");
+        const [integer, fractional] = (negative ? fixed.slice(1) : fixed).split(".");
+        formatted = `${negative ? "-" : ""}${integer.padStart(simpleFormat[1].length, "0")}${fractional === undefined ? "" : `.${fractional}`}`;
+      }
+    }
+  } else if (format !== "General" && format !== "@") {
+    unreliable = true;
+  }
+  if (!Number.isSafeInteger(value) && Number.isInteger(value)) unreliable = true;
+  return unreliable
+    ? { value: formatted, error: { field, message: `${heading} may have lost precision or formatting; check and confirm the value.` } }
+    : { value: formatted };
+}
+
+const importFields = ["asset_code", "description", "serial_number", "machine_reg", "divisions", "supplier", "plant_type"];
+const aliases = {
+  "asset id": "asset_code", "plant description": "description", "serial number": "serial_number",
+  "machine reg": "machine_reg", "machine registration": "machine_reg", "divisions": "divisions",
+  "region": "divisions", "supplier": "supplier", "plant type": "plant_type", "plant": "plant_type",
+};
+const ignoredHeading = /^(?:order\s*type|business|gang|employee|name|driver|operator|operative|staff|worker|person)(?:\b|$)/i;
+
+export async function readPlantRegister(file, sheetName) {
   if (!file.name.toLowerCase().endsWith(".xlsx")) throw new Error("Choose an .xlsx workbook.");
   if (!file.size || file.size > MAX_FILE_BYTES) throw new Error("The workbook must be no larger than 2 MB.");
   const bytes = new Uint8Array(await file.arrayBuffer());
@@ -122,37 +179,178 @@ export async function readPlantWorkbook(file) {
   } catch {
     throw new Error("The workbook could not be read. Use the downloaded template.");
   }
-  const sheet = workbook.getWorksheet("Plant Import");
-  if (!sheet) throw new Error('The workbook must contain a "Plant Import" worksheet.');
-  if (sheet.rowCount > MAX_IMPORT_ROWS + 1 || sheet.columnCount > headers.length) {
-    throw new Error(`Use no more than ${MAX_IMPORT_ROWS} data rows and the five template columns.`);
+  const sheets = workbook.worksheets.filter((candidate) =>
+    candidate.name.toLowerCase() !== "guide" && candidate.state === "visible"
+  );
+  const sheet = sheetName ? sheets.find((candidate) => candidate.name === sheetName)
+    : sheets.find((candidate) => candidate.name === "Plant Import") || sheets[0];
+  if (!sheet) throw new Error("The workbook contains no available import worksheet.");
+  if (sheet.rowCount > 1000 || sheet.columnCount > 50) {
+    throw new Error("Use a worksheet within the first 1,000 rows and 50 columns.");
   }
-  headers.forEach((header, index) => {
-    if (sheet.getRow(1).getCell(index + 1).value !== header) {
-      throw new Error(`Invalid heading in column ${index + 1}. Use the downloaded template.`);
-    }
-  });
-
-  const rows = [];
-  for (let rowNumber = 2; rowNumber <= sheet.rowCount; rowNumber += 1) {
-    const row = sheet.getRow(rowNumber);
-    const values = headers.map((_, index) => {
-      const cell = row.getCell(index + 1);
+  for (let rowNumber = 1; rowNumber <= sheet.rowCount; rowNumber++) {
+    for (let column = 1; column <= sheet.columnCount; column++) {
+      const cell = sheet.getRow(rowNumber).getCell(column);
       if (cell.formula || cell.sharedFormula) throw new Error(`Row ${rowNumber}: formulas are not allowed.`);
-      if (cell.value == null) return "";
-      if (typeof cell.value !== "string") {
-        throw new Error(`Row ${rowNumber}: ${headers[index]} must be text; numeric identifiers can lose leading zeros.`);
-      }
-      return cell.value.trim();
-    });
-    if (values.every((value) => !value)) continue;
-    rows.push({
-      row_number: rowNumber, asset_code: values[0], description: values[1],
-      serial_number: values[2], machine_reg: values[3], divisions: values[4],
-    });
+    }
   }
-  if (!rows.length) throw new Error("The Plant Import sheet contains no records.");
+  const columns = Array.from({ length: sheet.columnCount }, (_, index) => {
+    const cell = sheet.getRow(1).getCell(index + 1);
+    const name = typeof cell.value === "string" ? cell.value.trim() : "";
+    return { index: index + 1, name, ignored: !name || ignoredHeading.test(name) };
+  });
+  const mapping = Object.fromEntries(importFields.map((field) => [field, ""]));
+  for (const field of importFields) {
+    const matches = columns.filter((column) => !column.ignored && aliases[column.name.toLowerCase()] === field);
+    if (matches.length === 1) mapping[field] = String(matches[0].index);
+  }
+  return { sheet, sheetNames: sheets.map((item) => item.name), columns, mapping };
+}
+
+function normalizeDivisionName(value) {
+  return String(value || "").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function normalizeSupplierName(value) {
+  return String(value || "").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+export function mappedValueGroups(register, mapping, field) {
+  const column = register.columns.find((item) => String(item.index) === mapping[field] && !item.ignored);
+  if (!column) return [];
+  const values = new Map();
+  for (let rowNumber = 2; rowNumber <= register.sheet.rowCount; rowNumber++) {
+    const cell = register.sheet.getRow(rowNumber).getCell(column.index);
+    if (typeof cell.value !== "string") continue;
+    const parts = field === "divisions" ? cell.value.split(",") : [cell.value];
+    const rowKeys = new Set();
+    for (const part of parts) {
+      const name = part.trim().replace(/\s+/g, " ");
+      if (!name) continue;
+      const key = field === "plant_type" ? normalizePlantTypeName(name)
+        : field === "supplier" ? normalizeSupplierName(name) : normalizeDivisionName(name);
+      if (rowKeys.has(key)) continue;
+      rowKeys.add(key);
+      const group = values.get(key) || { name, count: 0 };
+      group.count += 1;
+      values.set(key, group);
+    }
+  }
+  return [...values.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+export function regionValues(register, mapping) {
+  return mappedValueGroups(register, mapping, "divisions").map((group) => group.name);
+}
+
+export function normalizePlantTypeName(value) {
+  return String(value || "").toLowerCase().replace(/[_/]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
+export function columnSamples(register, index) {
+  const column = register.columns.find((item) => String(item.index) === index && !item.ignored);
+  if (!column) return [];
+  const samples = [];
+  for (let rowNumber = 2; rowNumber <= register.sheet.rowCount && samples.length < 3; rowNumber++) {
+    const cell = importCell(register.sheet.getRow(rowNumber).getCell(column.index), "sample", column.name);
+    if (cell.value || cell.error) samples.push(cell.error ? `${cell.value || "(unsupported)"} (review)` : cell.value);
+  }
+  return samples;
+}
+
+export function mapPlantRegister(register, mapping, regions = {}) {
+  const selected = Object.values(mapping).filter(Boolean);
+  if (!mapping.asset_code || !mapping.divisions) throw new Error("Map Asset ID and divisions before continuing.");
+  if (new Set(selected).size !== selected.length) throw new Error("Each source column can only be mapped once.");
+  for (const index of selected) {
+    if (!register.columns.some((column) => String(column.index) === index && !column.ignored)) {
+      throw new Error("Ignored or unknown columns cannot be imported.");
+    }
+  }
+  for (const [field, index] of Object.entries(mapping)) {
+    const column = register.columns.find((item) => String(item.index) === index);
+    if (column?.name.toLowerCase() === "machine" && !["machine_reg", "serial_number"].includes(field)) {
+      throw new Error("Machine can only be mapped to registration or serial number.");
+    }
+  }
+  const regionColumn = register.columns.find((column) => String(column.index) === mapping.divisions);
+  const rows = [];
+  for (let rowNumber = 2; rowNumber <= register.sheet.rowCount; rowNumber++) {
+    const source = register.sheet.getRow(rowNumber);
+    const result = { row_number: rowNumber };
+    const errors = [];
+    for (let index = 0; index < importFields.length; index++) {
+      const field = importFields[index];
+      const cell = mapping[field] ? importCell(source.getCell(Number(mapping[field])), field, headers[index]) : { value: "" };
+      result[field] = cell.value;
+      if (cell.error) errors.push(cell.error);
+    }
+    if (result.divisions && (regionColumn?.name.toLowerCase() !== "divisions" || Object.keys(regions).length > 0)) {
+      const names = result.divisions.split(",").map((name) => name.trim()).filter(Boolean);
+      const lookup = (name) => Object.entries(regions).find(([key]) => normalizeDivisionName(key) === normalizeDivisionName(name));
+      const unmapped = names.filter((name) => !lookup(name));
+      const disregarded = names.filter((name) => {
+        const found = lookup(name);
+        return found && found[1] == null;
+      });
+      if (unmapped.length) errors.push({ field: "divisions", message: `Unmapped region: ${unmapped.join(", ")}` });
+      if (disregarded.length) errors.push({ field: "divisions", message: `Region decision deferred or disregarded: ${disregarded.join(", ")}` });
+      const resolved = [];
+      const seen = new Set();
+      for (const name of names) {
+        const target = lookup(name)?.[1];
+        if (!target) continue;
+        const key = normalizeDivisionName(target);
+        if (!seen.has(key)) { seen.add(key); resolved.push(target); }
+      }
+      result.divisions = resolved.join(", ");
+    }
+    if (result.machine_reg && (/^\d{7,}$/.test(result.machine_reg) || /^[a-z0-9]{10,}$/i.test(result.machine_reg))) {
+      errors.push({ field: "machine_reg", message: "Machine Reg value may be a serial number; review its destination." });
+    }
+    if (importFields.every((field) => !result[field]) && !errors.length) continue;
+    if (errors.length) result.input_errors = errors;
+    rows.push(result);
+    if (rows.length > MAX_IMPORT_ROWS) throw new Error(`Use no more than ${MAX_IMPORT_ROWS} data rows.`);
+  }
+  if (!rows.length) throw new Error("The selected columns contain no records.");
   return rows;
+}
+
+export function groupedNumericAssetIds(register, mapping, rows) {
+  const column = register.columns.find((item) => String(item.index) === mapping.asset_code);
+  if (!column) return [];
+  const flaggedRows = new Set(rows.filter((row) => row.input_errors?.some((error) =>
+    error.field === "asset_code" && /may have lost precision or formatting/.test(error.message)
+  )).map((row) => row.row_number));
+  const result = [];
+  for (const rowNumber of flaggedRows) {
+    const cell = register.sheet.getRow(rowNumber).getCell(column.index);
+    if (typeof cell.value !== "number" || !Number.isFinite(cell.value)) continue;
+    const digits = decimalText(cell.value).replace(/\D/g, "").replace(/^0+/, "").length;
+    const decimal = decimalText(cell.value).split(".")[1] || "";
+    if (digits > 15 || decimal.length > 15 || (Number.isInteger(cell.value) && !Number.isSafeInteger(cell.value))) continue;
+    const format = cell.numFmt || "General";
+    const simpleFormat = /^(0+)(?:\.(0+))?$/.exec(format);
+    if (format !== "General" && format !== "@" && !simpleFormat) continue;
+    if (simpleFormat) {
+      const integerPlaces = simpleFormat[1].length;
+      const decimalPlaces = simpleFormat[2]?.length || 0;
+      if (integerPlaces > 200 || decimalPlaces > 15 || Math.abs(cell.value) >= 1e21 ||
+        Number(cell.value.toFixed(decimalPlaces)) !== cell.value) continue;
+    }
+    const parsed = importCell(cell, "asset_code", "Asset ID");
+    if (parsed.error?.field === "asset_code") result.push({ row_number: rowNumber, value: parsed.value });
+  }
+  return result.sort((left, right) => left.row_number - right.row_number);
+}
+
+export async function readPlantWorkbook(file) {
+  const register = await readPlantRegister(file);
+  if (register.sheet.name !== "Plant Import" || headers.slice(0, 5).some((header, index) => register.columns[index]?.name !== header)) {
+    throw new Error("Invalid heading in template.");
+  }
+  return mapPlantRegister(register, register.mapping);
 }
 
 export function downloadBlob(data, filename, type) {
@@ -182,7 +380,19 @@ export function makeErrorReport(rows) {
   ].map((row) => row.map(csvCell).join(",")).join("\r\n");
 }
 
-export function makeReconciliationReport(results, preview, sourceRows) {
+function reconciliationRows(reconciliation = {}) {
+  const headings = ["Entity", "Incoming name", "Affected rows", "Decision", "Target / proposed name", "Applied", "Suggested name", "Suggestion reason", "Similar names reviewed"];
+  const rows = Object.entries({ regions: "Region / division", suppliers: "Supplier", plant_types: "Plant type" })
+    .flatMap(([kind, label]) => (reconciliation[kind] || []).map((item) => [
+      label, item.source, item.affected_rows, item.action,
+      item.action === "link" ? item.target_name : item.new_name || "",
+      item.applied ? "Yes" : "No", item.suggested_name || "", item.suggestion_reason || "",
+      (item.similar_matches || []).join("; "),
+    ]));
+  return [headings, ...rows];
+}
+
+export function makeReconciliationReport(results, preview, sourceRows, reconciliation) {
   if (!preview) {
     const summary = summarizeReconciliation(results);
     const first = results[0] || {};
@@ -191,6 +401,7 @@ export function makeReconciliationReport(results, preview, sourceRows) {
       ["Rows reviewed", summary.reviewed, "Created", summary.created, "Updated", summary.updated],
       ["Additional divisions", summary.divisions, "Exact duplicates skipped", summary.duplicates, "Excluded", summary.excluded],
       ["Field decisions disregarded", summary.disregarded, "Field decisions retained", summary.retained],
+      ...reconciliationRows(reconciliation),
       ...reportRows(results),
     ].map((row) => row.map(csvCell).join(",")).join("\r\n");
   }
@@ -256,5 +467,12 @@ export async function makeReconciliationWorkbook(history) {
   sheet.columns.forEach((column) => { column.width = 25; column.numFmt = "@"; });
   sheet.getRow(5).font = { bold: true };
   sheet.autoFilter = `A5:L${Math.max(5, sheet.rowCount)}`;
+  if (history.reconciliation) {
+    const decisions = workbook.addWorksheet("Structure reconciliation", { views: [{ state: "frozen", ySplit: 1 }] });
+    reconciliationRows(history.reconciliation).forEach((row) => decisions.addRow(row.map((value) => String(value ?? ""))));
+    decisions.columns.forEach((column) => { column.width = 28; column.numFmt = "@"; });
+    decisions.getRow(1).font = { bold: true };
+    decisions.autoFilter = `A1:I${Math.max(1, decisions.rowCount)}`;
+  }
   return workbook.xlsx.writeBuffer();
 }

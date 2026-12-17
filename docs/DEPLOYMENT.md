@@ -72,19 +72,64 @@ Never alter notification configuration or existing Maintenance grants.
 
 Plant Management administrators can download the two-sheet workbook, enter
 assets on Plant Import, preview exclusions and warnings, and confirm selected rows.
-Asset ID and at least one existing division are required; the description,
-serial number and registration are optional. Asset IDs and serial numbers must
-be entered as text to preserve leading zeros. The import never creates
-divisions. Division names are matched without regard
-to case, and repeated names on a row are assigned only once. Files are limited
+Asset ID and at least one division are required; the description,
+serial number, registration, supplier and plant type are optional. Text is recommended for identifiers:
+Excel may already have discarded leading zeros or significant digits from numeric
+cells. Simple numeric zero-padding and fixed-decimal formats are supported;
+ambiguous formats and precision are flagged for administrator review. Existing
+numeric identifiers within Excel's precision limit can be accepted as a group
+only after an administrator checks the displayed values against the source;
+leading zeros already lost by Excel cannot be recovered. Existing
+division names are matched without regard to case, and repeated names on a row
+are assigned only once. New divisions are created only after an administrator
+accepts the staged reconciliation and confirms an import that uses them. Files are limited
 to 2 MB and 500 data rows; formulas are rejected. The original distributed
 template remains compatible. The download fetches the
 division list afresh; workbook copies are snapshots and should be re-downloaded
-if the divisions change.
+if the divisions change. Both the original five-column and extended seven-column
+templates are supported. Other `.xlsx` registers first require column review.
+When a register has multiple eligible worksheets, the administrator must
+select the intended sheet; the Guide sheet is never imported.
+The `Machine` heading is never automatically assigned; an administrator must
+confirm registration, serial number or intentional exclusion. Region values are reconciled per upload. Exact matches ignoring case and
+surrounding whitespace are suggested, but the administrator must accept every
+decision. Unmatched regions can be linked to another searchable division, staged
+for creation under the existing `divisions` structure, or disregarded/deferred.
+Non-exact suggestions may use spelling or shared name components, but never link
+automatically; the administrator must decide whether the areas are the same.
+The importer does not infer geographic equivalence. Proposed names are checked
+again for exact and near-name conflicts
+at final confirmation. No division or catalogue entry is created during preview;
+selected proposals are created in the same transaction as the import and included
+in its permanent audit report. Gang, unnamed, Order Type,
+Business and employee-name columns cannot be mapped and are not included in
+confirmation or audit records. Formulas anywhere in the import sheet are rejected.
+Only mapped values are sent to the server. Suppliers and plant types use the
+existing administrator-managed catalogues and the same per-upload reconciliation
+choices: link an existing value, create a reviewed new value, leave the field
+blank/disregard it, or defer the affected rows. Matching ignores case and
+surrounding whitespace; plant type matching also normalizes spaces, underscores
+and slash separators, so register variants such as `Tanker_Bowser` resolve to
+the catalogue name `Tanker / Bowser`. Potential spelling conflicts require
+explicit review before a separate entry can be created. Existing machinery is
+not backfilled.
 
-Existing matches are excluded by default. Each description, serial number and
-registration can be retained, accepted, edited or disregarded; accepting or
-editing an empty optional value clears it. An empty description becomes the
+New divisions become visible through the existing authenticated `divisions`
+read policy and appear in normal Maintenance division selectors and reports.
+Creation does not add `user_divisions` assignments or change any user's access;
+division-specific defect notifications continue to go only to active admins
+explicitly assigned to that division. Existing plant/division RLS remains in
+force. The Contracts lookup reads active plant asset identifiers through its
+existing signed, rate-limited endpoint and does not use the proposed division
+name as an access grant or filter. Division creation therefore changes the
+shared Maintenance division list and can affect reports for assets explicitly
+assigned to it, but does not expand Contracts lookup access by itself. Review
+business ownership and notification-recipient assignments separately before
+using a new division operationally.
+
+Existing matches are excluded by default. Each description, serial number,
+registration, supplier and plant type can be retained, accepted, edited or
+disregarded. Populated fields cannot be replaced with blanks. An empty description becomes the
 existing Asset ID. Division additions require explicit selection and never
 remove prior assignments. Existing Asset IDs are not changed in reconciliation:
 some historical defect visibility still relies on their text. Similar IDs and
@@ -103,8 +148,10 @@ release. After separate approval, check for collisions using the exact
 expression. Resolve collisions through a separately approved, auditable process;
 never delete or merge history automatically. Apply
 `supabase/sql/plant-import/20261216_plant_import.sql`, then
-`supabase/sql/plant-import/20261216_plant_reconciliation.sql`, explicitly before
-releasing the portal; never use `db push`. The unique index also protects
+`supabase/sql/plant-import/20261216_plant_reconciliation.sql`, then
+`supabase/sql/plant-import/20261217_plant_register_fields.sql` explicitly before
+releasing the portal; never use `db push`. On an installation that already has
+the first two migrations, apply only the third. The unique index also protects
 manual inserts and edits. Index creation takes a table lock and fails the whole
 reconciliation SQL transaction if a collision appears. Plan a maintenance
 window and recheck immediately beforehand.
@@ -120,8 +167,15 @@ is revoked from authenticated users. The SQL creates a database role and
 temporarily grants role membership and schema CREATE to transfer function
 ownership, then revokes those temporary grants. Confirm the deployment account
 has the necessary role-creation and membership privileges before release.
-The reconciliation transaction adds divisions and updates the same asset UUID,
-never deletes/recreates it. Audit triggers retain server time, actor, old/new
+The reconciliation transaction may add explicitly approved divisions, suppliers
+and plant types and updates the same asset UUID, never deletes/recreates it.
+Division creation uses the existing RLS-authorized `divisions` table. The wrapper
+is `SECURITY INVOKER`, checks administrator and maintenance-mode status, and
+does not grant access or insert `user_divisions` rows. The transaction holds a
+short-lived lock on `divisions` while rechecking names and creating selected
+entries; the configured two-second `lock_timeout` limits waiting to acquire a
+lock, not how long a successful transaction holds it. Existing Maintenance
+division writes may wait during confirmation. Audit triggers retain server time, actor, old/new
 values and reconciliation context. Their table is writable only by the trigger;
 administrators can read history for assets visible under existing plant RLS.
 The interface shows at most 50 recent events. Earlier changes are not backfilled,
@@ -133,7 +187,11 @@ retry. Protect the browser session as operational data. A unique reference
 makes a retry of the same request return the original report without new writes;
 a different request using the reference is rejected. After an interrupted
 confirmation, retry the same request or check import history before abandoning
-it. History is not an immutable ledger against database owners or superusers.
+it. Resolve pending confirmations before deploying the register-fields
+migration: a pre-deployment snapshot may no longer match the extended record
+shape. If a pending retry is rejected after upgrade, check import history before
+abandoning it and preparing a fresh preview. History is not an immutable ledger
+against database owners or superusers.
 
 Reconciliation revalidates under an advisory lock, a `SHARE` lock on divisions,
 and `SHARE ROW EXCLUSIVE` locks on plant and division assignments. The two-second timeout limits
@@ -162,7 +220,13 @@ uses the native WebSocket. Keep its update, the PDF upgrade and unrelated
 development dependency advisories separate from this release.
 
 To roll back, restore the previous portal deployment, then apply
-`20261216_plant_reconciliation_rollback.sql` followed by
+`20261217_plant_register_fields_rollback.sql` to restore the previous import
+functions while retaining the supplier/type columns, catalogues and data. A
+reviewed forward migration is required before reapplying the new functions,
+because the catalogue objects are intentionally retained. The restored earlier
+reconciliation functions also restore their previous behaviour of allowing an
+administrator to clear optional values. To remove the entire
+original import feature as well, apply `20261216_plant_reconciliation_rollback.sql` followed by
 `20261216_plant_import_rollback.sql`. This removes the new RPCs but retains the
 unique index, restricted executor role, audit triggers, restricted audit tables,
 records and assignments.

@@ -1,15 +1,15 @@
 import React, { useRef, useState } from "react";
 import { supabase } from "./supabaseClient";
-import { downloadBlob, makeErrorReport, makePlantTemplate, makeReconciliationReport, makeReconciliationWorkbook, readPlantWorkbook, summarizeReconciliation } from "./plantImportWorkbook";
+import { columnSamples, downloadBlob, groupedNumericAssetIds, makeErrorReport, makePlantTemplate, makeReconciliationReport, makeReconciliationWorkbook, mappedValueGroups, normalizePlantTypeName, readPlantRegister, mapPlantRegister, summarizeReconciliation } from "./plantImportWorkbook";
 
 const buttonStyle = { padding: "9px 14px", borderRadius: 6, border: "1px solid #cbd5e1", cursor: "pointer" };
 const pendingKey = "plant-import-pending-confirmation";
-const fields = [["description", "Plant description"], ["serial_number", "Serial number"], ["machine_reg", "Machine registration"]];
+const fields = [["description", "Plant description"], ["serial_number", "Serial number"], ["machine_reg", "Machine registration"], ["supplier", "Supplier"], ["plant_type", "Plant type"]];
 const excluded = (row) => row.duplicate || row.errors.length > 0 || (row.existing && !row.existing_asset?.is_active);
 const normalized = (value) => String(value || "").trim().toLowerCase();
 
 function oneEditApart(left, right) {
-  if (!left || !right || left === right || left.length > 64 || right.length > 64 || Math.abs(left.length - right.length) > 1) return false;
+  if (!left || !right || left === right || left.length > 200 || right.length > 200 || Math.abs(left.length - right.length) > 1) return false;
   let a = 0, b = 0, differences = 0;
   while (a < left.length && b < right.length) {
     if (left[a] === right[b]) { a++; b++; continue; }
@@ -20,12 +20,243 @@ function oneEditApart(left, right) {
   return differences + Number(a < left.length || b < right.length) <= 1;
 }
 
+function reconcileKey(kind, value) {
+  if (kind === "plant_types") return normalizePlantTypeName(value);
+  return String(value || "").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function sharedRegionComponents(left, right) {
+  const leftParts = reconcileKey("regions", left).split(/[^a-z0-9]+/).filter((part) => part.length >= 4);
+  const rightParts = new Set(reconcileKey("regions", right).split(/[^a-z0-9]+/).filter((part) => part.length >= 4));
+  return leftParts.filter((part) => rightParts.has(part));
+}
+
+function createEntityPlan(register, mapping, entityLists) {
+  return Object.fromEntries(Object.entries({
+    regions: ["divisions", entityLists.divisions],
+    suppliers: ["supplier", entityLists.suppliers],
+    plant_types: ["plant_type", entityLists.plantTypes],
+  }).map(([kind, [field, options]]) => [kind, mappedValueGroups(register, mapping, field).map(({ name, count }) => {
+    const key = reconcileKey(kind, name);
+    const exact = options.filter((item) => reconcileKey(kind, item.name) === key);
+    const similar = options.filter((item) => reconcileKey(kind, item.name) !== key &&
+      oneEditApart(key, reconcileKey(kind, item.name)));
+    const shared = kind === "regions" ? options.filter((item) => sharedRegionComponents(name, item.name).length > 0) : [];
+    const suggested = exact.length === 1 ? exact[0]
+      : similar.length === 1 ? similar[0] : shared.length === 1 ? shared[0] : null;
+    return {
+      source: name,
+      affectedRows: count,
+      action: exact.length === 1 ? "suggested" : "",
+      targetName: exact.length === 1 ? exact[0].name : "",
+      proposedName: name,
+      suggestedName: suggested?.name || "",
+      suggestionReason: exact.length === 1 ? "Exact name after case and whitespace normalization."
+        : similar.length === 1 ? "Possible one-character spelling variation; verify before linking."
+          : kind === "regions" && shared.length === 1 ? "Shares a region name component; verify whether these are actually the same area. This is only a suggestion."
+          : exact.length > 1 ? "Multiple existing names match after normalization; resolve duplicates or defer this value."
+            : similar.length > 1 ? "Several possible spelling matches; choose explicitly or create after review."
+              : kind === "regions" && shared.length > 1 ? "Several existing divisions share a name component; choose explicitly or create after review."
+                : "No exact or close spelling match was found.",
+    };
+  })]));
+}
+
+function reconciliationPlanForAudit(plan, entityLists) {
+  return Object.fromEntries(Object.entries(plan).map(([kind, entries]) => [
+    kind,
+    entries.map((entry) => {
+      const action = entry.action === "suggested" || entry.action === "existing" ? "link" : entry.action;
+      const options = kind === "regions" ? entityLists.divisions
+        : kind === "suppliers" ? entityLists.suppliers : entityLists.plantTypes;
+      const proposedName = entry.proposedName.trim().replace(/\s+/g, " ");
+      const similarMatches = action === "create"
+        ? options.filter((item) => reconcileKey(kind, item.name) !== reconcileKey(kind, proposedName) &&
+          oneEditApart(reconcileKey(kind, item.name), reconcileKey(kind, proposedName)))
+          .map((item) => item.name).sort((a, b) => a.localeCompare(b))
+        : [];
+      return {
+        source: entry.source,
+        affected_rows: entry.affectedRows,
+        action,
+        target_name: action === "link" ? entry.targetName : null,
+        new_name: action === "create" ? proposedName : null,
+        suggested_name: entry.suggestedName || null,
+        suggestion_reason: entry.suggestionReason,
+        similar_matches: similarMatches,
+        similar_matches_reviewed: action === "create" && (similarMatches.length === 0 || entry.similarMatchesReviewed === true),
+      };
+    }),
+  ]));
+}
+
+function markAppliedCreations(reconciliation, requestRows) {
+  const normalize = (kind, value) => reconcileKey(kind, value);
+  return Object.fromEntries(Object.entries(reconciliation).map(([kind, entries]) => [
+    kind,
+    entries.map((entry) => {
+      if (entry.action !== "create") return { ...entry, applied: false };
+      const target = normalize(kind, entry.new_name);
+      const applied = requestRows.some((row) => {
+        if (!["create", "update"].includes(row.action)) return false;
+        if (kind === "regions") {
+          if (row.action === "update" && !row.add_divisions) return false;
+          return row.divisions.split(",").some((name) => normalize(kind, name) === target);
+        }
+        const field = kind === "suppliers" ? "supplier" : "plant_type";
+        if (row.action === "create") return normalize(kind, row[field]) === target;
+        const fieldDecision = row.fields?.[field];
+        if (!fieldDecision || !["accept", "edit"].includes(fieldDecision.action)) return false;
+        return normalize(kind, fieldDecision.action === "edit" ? fieldDecision.value : row[field]) === target;
+      });
+      return { ...entry, applied };
+    }),
+  ]));
+}
+
+function EntityDecisionRow({ kind, entry, options, onChange }) {
+  const [search, setSearch] = useState("");
+  const kindLabel = kind === "regions" ? "region" : kind === "suppliers" ? "supplier" : "plant type";
+  const normalizedProposed = reconcileKey(kind, entry.proposedName);
+  const similar = options.filter((item) => reconcileKey(kind, item.name) !== normalizedProposed &&
+    oneEditApart(reconcileKey(kind, item.name), normalizedProposed));
+  const exactMatches = options.filter((item) => reconcileKey(kind, item.name) === normalizedProposed);
+  const exact = exactMatches.length > 0;
+  const actionOptions = [
+    ...(entry.suggestedName ? [["suggested", `Link to suggested: ${entry.suggestedName}`]] : []),
+    ["existing", "Select another existing name"],
+    ["create", `Create new ${kindLabel}`],
+    ["disregard", kind === "regions" ? "Disregard / defer affected records" : "Disregard this field (leave blank)"],
+    ["defer", "Defer affected records"],
+  ];
+  return <article style={{ borderTop: "1px solid #e2e8f0", padding: "12px 0" }}>
+    <strong>{entry.source}</strong> — {entry.affectedRows} affected machinery record(s)
+    <p style={{ margin: "5px 0 8px" }}>
+      Suggested match: {entry.suggestedName || "None"} — {entry.suggestionReason}
+    </p>
+    <label>Decision{" "}
+      <select aria-label={`${kindLabel} decision for ${entry.source}`} value={entry.action}
+        onChange={(event) => onChange({
+          action: event.target.value,
+          targetName: event.target.value === "suggested" ? entry.suggestedName : event.target.value === "existing" ? "" : entry.targetName,
+          similarMatchesReviewed: false,
+        })}>
+        <option value="">Choose an action</option>
+        {actionOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+      </select>
+    </label>
+    {entry.action === "existing" && <div style={{ marginTop: 8 }}>
+      <label>Search existing {kindLabel}s{" "}
+        <input type="search" value={search} onChange={(event) => setSearch(event.target.value)} />
+      </label>{" "}
+      <select aria-label={`Existing ${kindLabel} for ${entry.source}`} value={entry.targetName}
+        onChange={(event) => onChange({ targetName: event.target.value })}>
+        <option value="">Select an existing {kindLabel}</option>
+        {options.filter((item) => item.name.toLowerCase().includes(search.trim().toLowerCase()))
+          .map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}
+      </select>
+    </div>}
+    {entry.action === "create" && <div style={{ marginTop: 8 }}>
+      <label>Proposed {kindLabel} name{" "}
+        <input type="text" maxLength={200} value={entry.proposedName}
+          onChange={(event) => onChange({ proposedName: event.target.value, similarMatchesReviewed: false })} />
+      </label>
+      {exactMatches.length > 1 && <p role="alert">Multiple existing names match after normalization. Resolve the duplicate entries outside this import, or disregard/defer the incoming value.</p>}
+      {exact && exactMatches.length === 1 && <p role="alert">This name already matches an existing entry. Link to it or choose a distinct name.</p>}
+      {similar.length > 0 && <div>
+        <p>Possible spelling or naming conflicts to review: {similar.map((item) => item.name).join(", ")}.</p>
+        <label><input type="checkbox" checked={entry.similarMatchesReviewed === true}
+          onChange={(event) => onChange({ similarMatchesReviewed: event.target.checked })} />
+          I reviewed these names and still intend to create this separate {kindLabel}.</label>
+      </div>}
+      {kind === "regions" && <p>Creating a new division does not grant user access or assign notification administrators. Arrange notification assignments separately if this division needs alerts.</p>}
+      {kind === "regions" && /[,]/.test(entry.proposedName) && <p role="alert">Region names cannot contain commas because commas separate multiple divisions in the template.</p>}
+    </div>}
+  </article>;
+}
+
+function EntityReconciliationDialog({ open, plan, options, onChange, onApply, onCancel, disabled }) {
+  const [error, setError] = useState("");
+  if (!open) return null;
+  const labels = { regions: "Regions / divisions", suppliers: "Suppliers", plant_types: "Plant types" };
+  function apply() {
+    for (const [kind, entries] of Object.entries(plan)) {
+      const list = kind === "regions" ? options.divisions : kind === "suppliers" ? options.suppliers : options.plantTypes;
+      for (const entry of entries) {
+        if (!entry.action) { setError(`Choose an action for ${kind.slice(0, -1)} "${entry.source}".`); return; }
+        const exactMatches = list.filter((item) => reconcileKey(kind, item.name) === reconcileKey(kind, entry.proposedName));
+        if (exactMatches.length > 1 && !["disregard", "defer"].includes(entry.action)) {
+          const label = kind === "regions" ? "region" : kind === "suppliers" ? "supplier" : "plant type";
+          setError(`Multiple existing ${label} names match "${entry.source}". Resolve the duplicate entries or disregard/defer this value.`);
+          return;
+        }
+        if (entry.action === "suggested" && !entry.targetName) { setError(`Select the suggested match for "${entry.source}".`); return; }
+        if (entry.action === "existing" && !list.some((item) => item.name === entry.targetName)) {
+        setError(`Select an existing name for "${entry.source}".`); return;
+        }
+        if (entry.action === "create") {
+          const proposed = entry.proposedName.trim().replace(/\s+/g, " ");
+          if (!proposed || proposed.length > 200 || (kind === "regions" && proposed.includes(","))) {
+          setError(`Enter a valid proposed name for "${entry.source}".`); return;
+          }
+          if (list.some((item) => reconcileKey(kind, item.name) === reconcileKey(kind, proposed))) {
+          setError(`"${proposed}" already matches an existing name. Link to it or enter a distinct name.`); return;
+          }
+          const similar = list.filter((item) => reconcileKey(kind, item.name) !== reconcileKey(kind, proposed) &&
+            oneEditApart(reconcileKey(kind, item.name), reconcileKey(kind, proposed)));
+          if (similar.length && !entry.similarMatchesReviewed) {
+          setError(`Review the possible spelling conflicts for "${proposed}" before creating it.`); return;
+          }
+        }
+      }
+    }
+    setError("");
+    onApply();
+  }
+  return <div role="dialog" aria-modal="true" aria-labelledby="entity-reconciliation-heading"
+    style={{ position: "fixed", inset: 0, zIndex: 1000, background: "rgba(15, 23, 42, .65)", display: "grid", placeItems: "center", padding: 18 }}>
+    <section style={{ width: "min(900px, 100%)", maxHeight: "90vh", overflowY: "auto", background: "#fff", borderRadius: 10, padding: 20 }}>
+      <h3 id="entity-reconciliation-heading">Region, supplier and plant type reconciliation</h3>
+      <p>Exact names are recognized after case and surrounding-whitespace normalization, but every decision must be accepted here. Other suggestions may use spelling or shared name components only; they never link automatically, and geographic equivalence is not inferred. Proposed entries are not created until final confirmation.</p>
+      {Object.entries(plan).map(([kind, entries]) => <section key={kind} aria-label={labels[kind]}>
+        <h4>{labels[kind]}</h4>
+        {entries.length === 0 ? <p>No incoming values.</p> : entries.map((entry, index) => <EntityDecisionRow key={`${entry.source}-${index}`}
+          kind={kind} entry={entry} options={kind === "regions" ? options.divisions : kind === "suppliers" ? options.suppliers : options.plantTypes}
+          onChange={(update) => onChange(kind, index, update)} />)}
+      </section>)}
+      {error && <p role="alert">{error}</p>}
+      <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", marginTop: 14 }}>
+        <button type="button" style={buttonStyle} disabled={disabled} onClick={onCancel}>Cancel</button>
+        <button type="button" style={{ ...buttonStyle, background: "#1d4ed8", color: "white" }} disabled={disabled} onClick={apply}>
+          Accept decisions and prepare preview
+        </button>
+      </div>
+    </section>
+  </div>;
+}
+
 function initialDecision(row) {
   return {
     enabled: !excluded(row) && !row.existing && row.potential_matches.length === 0,
     add_divisions: false,
     fields: Object.fromEntries(fields.map(([name]) => [name, { action: "retain", value: "" }])),
   };
+}
+
+function ReviewInputErrors({ source, disabled, onReview }) {
+  const editable = [["asset_code", "Asset ID"], ["description", "Plant description"], ["serial_number", "Serial number"],
+    ["machine_reg", "Machine registration"], ["supplier", "Supplier"], ["plant_type", "Plant type"], ["divisions", "Divisions"]];
+  const [values, setValues] = useState(() => Object.fromEntries(editable.map(([field]) => [field, source[field] || ""])));
+  return <details>
+    <summary>Correct or confirm this row</summary>
+    <p>Check values against the original register. Excel may already have lost digits or formatting.</p>
+    {editable.map(([field, label]) => <label key={field} style={{ display: "block", marginBottom: 8 }}>
+      {label}{" "}
+      <input type="text" value={values[field]} disabled={disabled}
+        onChange={(event) => setValues((previous) => ({ ...previous, [field]: event.target.value }))} />
+    </label>)}
+    <button type="button" style={buttonStyle} disabled={disabled} onClick={() => onReview(values)}>Confirm corrected values and refresh preview</button>
+  </details>;
 }
 
 export function PlantAuditHistory({ assetId, withAuthRetry }) {
@@ -77,10 +308,23 @@ function ImportReport({ history }) {
     <p>{history.occurred_at} — administrator {history.actor_id} — reference {history.reference}</p>
     <p>Reviewed: {summary.reviewed} | Created: {summary.created} | Updated: {summary.updated} | Additional divisions: {summary.divisions} |
       Exact duplicates skipped: {summary.duplicates} | Excluded: {summary.excluded} | Disregarded fields: {summary.disregarded} | Retained fields: {summary.retained}</p>
-    <button type="button" style={buttonStyle} onClick={() => downloadBlob(makeReconciliationReport(history.report),
+    <button type="button" style={buttonStyle} onClick={() =>     downloadBlob(makeReconciliationReport(history.report, null, null, history.reconciliation),
       `plant-reconciliation-${history.reference}.csv`, "text/csv;charset=utf-8")}>Download CSV</button>{" "}
     <button type="button" style={buttonStyle} onClick={downloadExcel}>Download Excel</button>
     {errorMessage && <p role="status">{errorMessage}</p>}
+    {history.reconciliation && <details>
+      <summary>Region, supplier and plant type decisions</summary>
+      {Object.entries({ regions: "Regions / divisions", suppliers: "Suppliers", plant_types: "Plant types" }).map(([kind, label]) =>
+        <section key={kind}>
+          <h5>{label}</h5>
+          {(history.reconciliation[kind] || []).length === 0 ? <p>No decisions recorded.</p>
+            : <ul>{history.reconciliation[kind].map((item, index) => <li key={`${item.source}-${index}`}>
+              {item.source} ({item.affected_rows} rows): {item.action}
+              {item.action === "link" ? ` to ${item.target_name}` : item.action === "create" ? ` as ${item.new_name}${item.applied ? " (created)" : " (not created; no selected row used it)"}` : ""}
+              {item.similar_matches?.length ? `; names reviewed: ${item.similar_matches.join(", ")}` : ""}
+            </li>)}</ul>}
+        </section>)}
+    </details>}
     <details><summary>View reconciliation report</summary>
       <div style={{ overflowX: "auto" }}><table>
         <thead><tr>{["Excel row", "Uploaded ID", "Matched ID", "Outcome", "Uploaded", "Previous", "Replacement", "Decisions", "Reasons"]
@@ -107,10 +351,11 @@ function PlantImportHistory({ withAuthRetry }) {
     setErrorMessage("");
     try {
       const { data, error } = await withAuthRetry(() => supabase.from("plant_import_history")
-        .select("reference, occurred_at, actor_id, report").order("occurred_at", { ascending: false })
+        .select("reference, occurred_at, actor_id, report, reconciliation").order("occurred_at", { ascending: false })
         .order("reference", { ascending: false }).range(nextOffset, nextOffset + 19));
       if (error) throw error;
-      if (!Array.isArray(data) || data.some((entry) => !Array.isArray(entry.report))) throw new Error("Invalid import history response.");
+      if (!Array.isArray(data) || data.some((entry) => !Array.isArray(entry.report) ||
+        (entry.reconciliation != null && typeof entry.reconciliation !== "object"))) throw new Error("Invalid import history response.");
       setItems(data);
       setOffset(nextOffset);
     } catch (error) { setErrorMessage(`Error loading import history: ${error.message}`); }
@@ -132,8 +377,16 @@ function PlantImportHistory({ withAuthRetry }) {
   </section>;
 }
 
-export default function PlantBulkImport({ onImported, withAuthRetry }) {
+export default function PlantBulkImport({ onImported, withAuthRetry, divisions, suppliers, plantTypes }) {
   const [file, setFile] = useState(null);
+  const [register, setRegister] = useState(null);
+  const [mapping, setMapping] = useState({});
+  const [sheetReviewed, setSheetReviewed] = useState(false);
+  const [machineReviewed, setMachineReviewed] = useState(false);
+  const [numericGroupReviewed, setNumericGroupReviewed] = useState(false);
+  const [reconciliationOpen, setReconciliationOpen] = useState(false);
+  const [entityPlan, setEntityPlan] = useState({ regions: [], suppliers: [], plant_types: [] });
+  const [auditReconciliation, setAuditReconciliation] = useState({ regions: [], suppliers: [], plant_types: [] });
   const [rows, setRows] = useState([]);
   const [preview, setPreview] = useState(null);
   const [decisions, setDecisions] = useState({});
@@ -146,7 +399,8 @@ export default function PlantBulkImport({ onImported, withAuthRetry }) {
       const saved = sessionStorage.getItem(pendingKey);
       if (!saved) return null;
       const request = JSON.parse(saved);
-      if (typeof request.reference !== "string" || typeof request.actor !== "string" || !Array.isArray(request.rows)) throw new Error("Invalid saved confirmation");
+      if (typeof request.reference !== "string" || typeof request.actor !== "string" || !Array.isArray(request.rows) ||
+        (request.reconciliation != null && typeof request.reconciliation !== "object")) throw new Error("Invalid saved confirmation");
       return request;
     } catch (error) {
       return { error: `Cannot recover the pending confirmation: ${error.message}. Check import history before clearing browser session data.` };
@@ -156,6 +410,14 @@ export default function PlantBulkImport({ onImported, withAuthRetry }) {
 
   function reset() {
     setFile(null);
+    setRegister(null);
+    setMapping({});
+    setSheetReviewed(false);
+    setMachineReviewed(false);
+    setNumericGroupReviewed(false);
+    setReconciliationOpen(false);
+    setEntityPlan({ regions: [], suppliers: [], plant_types: [] });
+    setAuditReconciliation({ regions: [], suppliers: [], plant_types: [] });
     setRows([]);
     setPreview(null);
     setDecisions({});
@@ -177,15 +439,44 @@ export default function PlantBulkImport({ onImported, withAuthRetry }) {
     } finally { setBusy(false); }
   }
 
-  async function preparePreview(parsed) {
-    const { data, error } = await supabase.rpc("preview_plant_import", { p_rows: parsed });
+  async function preparePreview(parsed, reconciliation = auditReconciliation) {
+    const newNames = Object.fromEntries(Object.entries(reconciliation).map(([kind, entries]) => [
+      kind,
+      new Set(entries.filter((entry) => entry.action === "create").map((entry) =>
+        reconcileKey(kind, entry.new_name || ""))),
+    ]));
+    if (!divisions.length && parsed.some((row) => row.divisions)) {
+      throw new Error("No existing divisions are available to prepare the preview.");
+    }
+    const safeRows = parsed.map((row) => {
+      const intended = row.divisions.split(",").map((name) => name.trim()).filter(Boolean);
+      const safeDivisions = intended.filter((name) => !newNames.regions.has(reconcileKey("regions", name)));
+      const previewDivisions = safeDivisions.length ? safeDivisions : divisions.length ? [divisions[0].name] : [];
+      return {
+        ...row,
+        divisions: previewDivisions.join(", "),
+        supplier: newNames.suppliers.has(reconcileKey("suppliers", row.supplier)) ? "" : row.supplier,
+        plant_type: newNames.plant_types.has(reconcileKey("plant_types", row.plant_type)) ? "" : row.plant_type,
+      };
+    });
+    const { data, error } = await supabase.rpc("preview_plant_import", { p_rows: safeRows });
     if (error) throw error;
     if (!Array.isArray(data) || data.length !== parsed.length || data.some((row) =>
       !Array.isArray(row.errors) || !Array.isArray(row.warnings) || !Array.isArray(row.division_names) || !Array.isArray(row.potential_matches)
     )) throw new Error("Invalid server preview response.");
+    const displayData = data.map((row) => {
+      const source = parsed.find((item) => item.row_number === row.row_number);
+      return {
+        ...row,
+        division_names: source.divisions.split(",").map((name) => name.trim()).filter(Boolean),
+        supplier: source.supplier,
+        plant_type: source.plant_type,
+      };
+    });
     setRows(parsed);
-    setPreview(data);
-    setDecisions(Object.fromEntries(data.map((row) => [row.row_number, initialDecision(row)])));
+    setPreview(displayData);
+    setDecisions(Object.fromEntries(displayData.map((row) => [row.row_number, initialDecision(row)])));
+    setNumericGroupReviewed(false);
   }
 
   async function previewImport() {
@@ -196,8 +487,94 @@ export default function PlantBulkImport({ onImported, withAuthRetry }) {
     setReport(null);
     try {
       if (!file) throw new Error("Choose a completed template first.");
-      const parsed = (await readPlantWorkbook(file)).map((row) => ({ ...row, original_asset_code: row.asset_code }));
-      await preparePreview(parsed);
+      const loaded = await readPlantRegister(file);
+      setRegister(loaded);
+      setMapping(loaded.mapping);
+      setSheetReviewed(loaded.sheetNames.length === 1 || loaded.sheet.name === "Plant Import");
+      setMachineReviewed(false);
+      setNumericGroupReviewed(false);
+      setEntityPlan({ regions: [], suppliers: [], plant_types: [] });
+      setAuditReconciliation({ regions: [], suppliers: [], plant_types: [] });
+      setReconciliationOpen(false);
+    } catch (error) {
+      setMessage(`Error preparing preview: ${error.message}`);
+    } finally { setBusy(false); }
+  }
+
+  async function changeSheet(name) {
+    setBusy(true);
+    setMessage("");
+    try {
+      const loaded = await readPlantRegister(file, name);
+      setRegister(loaded);
+      setMapping(loaded.mapping);
+      setMachineReviewed(false);
+      setNumericGroupReviewed(false);
+      setSheetReviewed(true);
+      setEntityPlan({ regions: [], suppliers: [], plant_types: [] });
+      setAuditReconciliation({ regions: [], suppliers: [], plant_types: [] });
+      setReconciliationOpen(false);
+    } catch (error) {
+      setMessage(`Error reading worksheet: ${error.message}`);
+    } finally { setBusy(false); }
+  }
+
+  function openReconciliation() {
+    setMessage("");
+    try {
+      if (!sheetReviewed) throw new Error("Select the worksheet to import.");
+      if (!mapping.asset_code || !mapping.divisions) throw new Error("Map Asset ID and divisions / region before continuing.");
+      const machine = register.columns.find((column) => column.name.toLowerCase() === "machine");
+      if (machine && !machineReviewed) {
+        throw new Error("Review the Machine column and confirm its mapping or intentional exclusion.");
+      }
+      setEntityPlan(createEntityPlan(register, mapping, { divisions, suppliers, plantTypes }));
+      setReconciliationOpen(true);
+    } catch (error) {
+      setMessage(`Error preparing reconciliation: ${error.message}`);
+    }
+  }
+
+  async function previewMapped() {
+    setBusy(true);
+    setMessage("");
+    try {
+      const auditPlan = reconciliationPlanForAudit(entityPlan, { divisions, suppliers, plantTypes });
+      const regionDecisions = Object.fromEntries(entityPlan.regions.map((entry) => [
+        entry.source,
+        ["suggested", "existing"].includes(entry.action) ? entry.targetName
+          : entry.action === "create" ? entry.proposedName.trim().replace(/\s+/g, " ") : null,
+      ]));
+      const supplierDecisions = new Map(entityPlan.suppliers.map((entry) =>
+        [reconcileKey("suppliers", entry.source), entry]));
+      const typeDecisions = new Map(entityPlan.plant_types.map((entry) =>
+        [reconcileKey("plant_types", entry.source), entry]));
+      const parsed = mapPlantRegister(register, mapping, regionDecisions).map((row) => {
+        const supplierEntry = supplierDecisions.get(reconcileKey("suppliers", row.supplier));
+        const typeEntry = typeDecisions.get(reconcileKey("plant_types", row.plant_type));
+        const resolve = (entry, current, kind) => {
+          if (!entry) return current;
+          if (["suggested", "existing"].includes(entry.action)) return entry.targetName;
+          if (entry.action === "create") return entry.proposedName.trim().replace(/\s+/g, " ");
+          if (entry.action === "defer") {
+            row.input_errors = [...(row.input_errors || []), {
+              field: kind === "suppliers" ? "supplier" : "plant_type",
+              message: `${kind === "suppliers" ? "Supplier" : "Plant type"} decision deferred for this record.`,
+            }];
+          }
+          return "";
+        };
+        const assetRow = {
+          ...row,
+          supplier: resolve(supplierEntry, row.supplier, "suppliers"),
+          plant_type: resolve(typeEntry, row.plant_type, "plant_types"),
+          original_asset_code: row.asset_code,
+        };
+        return assetRow;
+      });
+      setAuditReconciliation(auditPlan);
+      setReconciliationOpen(false);
+      await preparePreview(parsed, auditPlan);
     } catch (error) {
       setMessage(`Error preparing preview: ${error.message}`);
     } finally { setBusy(false); }
@@ -213,6 +590,45 @@ export default function PlantBulkImport({ onImported, withAuthRetry }) {
     } catch (error) {
       setMessage(`Error comparing candidate: ${error.message}. Prepare the preview again.`);
     } finally { setBusy(false); }
+  }
+
+  async function reviewInput(rowNumber, values) {
+    setBusy(true);
+    setMessage("");
+    try {
+      await preparePreview(rows.map((row) => {
+        if (row.row_number !== rowNumber) return row;
+        const updated = { ...row, ...values };
+        delete updated.input_errors;
+        return updated;
+      }));
+      setMessage("Values confirmed. All earlier row selections and field decisions were reset; review them again.");
+    } catch (error) {
+      setMessage(`Error refreshing preview: ${error.message}. Prepare the preview again.`);
+    } finally { setBusy(false); }
+  }
+
+  async function acceptGroupedNumericIdentifiers() {
+    if (!window.confirm(`Accept the ${groupedNumericIds.length} displayed numeric Asset IDs as text? Verify every value against the source register; leading zeros or digits already lost by Excel cannot be recovered.`)) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      const acceptedRows = new Set(groupedNumericIds.map((item) => item.row_number));
+      const updated = rows.map((row) => acceptedRows.has(row.row_number)
+        ? { ...row, input_errors: row.input_errors.filter((error) => error.field !== "asset_code") }
+        : row);
+      await preparePreview(updated);
+      setMessage(`Accepted ${groupedNumericIds.length} displayed numeric Asset ID value(s). Other row errors remain; all row decisions were reset for review.`);
+    } catch (error) {
+      setMessage(`Error accepting numeric identifiers: ${error.message}. Prepare the preview again.`);
+    } finally { setBusy(false); }
+  }
+
+  function changeEntityDecision(kind, index, update) {
+    setEntityPlan((previous) => ({
+      ...previous,
+      [kind]: previous[kind].map((entry, entryIndex) => entryIndex === index ? { ...entry, ...update } : entry),
+    }));
   }
 
   function setDecision(rowNumber, update) {
@@ -234,20 +650,42 @@ export default function PlantBulkImport({ onImported, withAuthRetry }) {
   async function confirmImport() {
     if (confirming.current) return;
     if (pending?.error) { setMessage(pending.error); return; }
+    if (!pending && preview.some((row) => row.existing_asset?.is_active && decisions[row.row_number]?.enabled &&
+      fields.some(([name]) => {
+        const choice = decisions[row.row_number].fields[name];
+        return !!row.existing_asset[name] && choice.action === "edit" && !choice.value.trim();
+      }))) {
+      setMessage("A populated field cannot be replaced with a blank value. Retain it or enter a replacement.");
+      return;
+    }
     confirming.current = true;
-    const sourceByNumber = new Map(rows.map((row) => [row.row_number, row]));
+    const requestRows = preview.map((row) => {
+      const decision = decisions[row.row_number];
+      const included = !excluded(row) && decision?.enabled;
+      const requestRow = {
+        ...sourceByNumber.get(row.row_number),
+        action: included ? (row.existing ? "update" : "create") : "exclude",
+        ...(row.existing && row.existing_asset?.is_active
+          ? { expected: row.existing_asset, fields: decision.fields, add_divisions: decision.add_divisions } : {}),
+      };
+      if (requestRow.action === "update") {
+        if (!decision.add_divisions) requestRow.divisions = row.existing_asset.division_names.join(", ");
+        for (const field of ["supplier", "plant_type"]) {
+          const fieldDecision = decision.fields[field];
+          if (fieldDecision.action === "retain" || fieldDecision.action === "disregard") {
+            requestRow[field] = row.existing_asset[field] || "";
+          } else if (fieldDecision.action === "edit") {
+            requestRow[field] = fieldDecision.value.trim();
+          }
+        }
+      }
+      return requestRow;
+    });
+    const confirmedReconciliation = pending?.reconciliation || markAppliedCreations(auditReconciliation, requestRows);
     const request = pending || {
       reference: crypto.randomUUID(),
-      rows: preview.map((row) => {
-        const decision = decisions[row.row_number];
-        const included = !excluded(row) && decision?.enabled;
-        return {
-          ...sourceByNumber.get(row.row_number),
-          action: included ? (row.existing ? "update" : "create") : "exclude",
-          ...(row.existing && row.existing_asset?.is_active
-            ? { expected: row.existing_asset, fields: decision.fields, add_divisions: decision.add_divisions } : {}),
-        };
-      }),
+      reconciliation: confirmedReconciliation,
+      rows: requestRows,
     };
     setBusy(true);
     setMessage("");
@@ -259,10 +697,16 @@ export default function PlantBulkImport({ onImported, withAuthRetry }) {
       request.actor = identity.user.id;
       sessionStorage.setItem(pendingKey, JSON.stringify(request));
       setPending(request);
-      const { data, error } = await supabase.rpc("confirm_plant_import", { p_reference: request.reference, p_rows: request.rows });
+      request.reconciliation = request.reconciliation || { regions: [], suppliers: [], plant_types: [] };
+      const { data, error } = await supabase.rpc("confirm_plant_import_reconciled", {
+        p_reference: request.reference, p_rows: request.rows, p_reconciliation: request.reconciliation,
+      });
       if (error) throw error;
       if (!Array.isArray(data) || data.length !== request.rows.length) throw new Error("The server returned an unexpected reconciliation response.");
-      setReport({ reference: request.reference, occurred_at: data[0].recorded_at, actor_id: data[0].actor_id, report: data });
+      setReport({
+        reference: request.reference, occurred_at: data[0].recorded_at, actor_id: data[0].actor_id,
+        report: data, reconciliation: request.reconciliation,
+      });
       sessionStorage.removeItem(pendingKey);
       setPending(null);
       reset();
@@ -275,6 +719,25 @@ export default function PlantBulkImport({ onImported, withAuthRetry }) {
   }
 
   const selected = preview?.filter((row) => !excluded(row) && decisions[row.row_number]?.enabled) || [];
+  const sourceByNumber = new Map(rows.map((row) => [row.row_number, row]));
+  const groupedNumericIds = register && rows.length ? groupedNumericAssetIds(register, mapping, rows) : [];
+  const proposed = auditReconciliation
+    ? Object.entries(auditReconciliation).flatMap(([kind, entries]) => entries
+      .filter((entry) => entry.action === "create" && selected.some((row) => {
+        const source = sourceByNumber.get(row.row_number);
+        const target = reconcileKey(kind, entry.new_name);
+        if (kind === "regions") {
+          return (!row.existing || decisions[row.row_number].add_divisions) &&
+            row.division_names.some((name) => reconcileKey(kind, name) === target);
+        }
+        const field = kind === "suppliers" ? "supplier" : "plant_type";
+        if (!row.existing) return reconcileKey(kind, source[field]) === target;
+        const choice = decisions[row.row_number].fields[field];
+        return ["accept", "edit"].includes(choice.action) &&
+          reconcileKey(kind, choice.action === "edit" ? choice.value : source[field]) === target;
+      }))
+      .map((entry) => ({ kind, name: entry.new_name, count: entry.affected_rows })))
+    : [];
   const locked = busy || !!pending;
   return (
     <section aria-labelledby="plant-import-heading" style={{ border: "1px solid #e5e7eb", borderRadius: 8, padding: 16, marginBottom: 20, backgroundColor: "#fff" }}>
@@ -284,7 +747,13 @@ export default function PlantBulkImport({ onImported, withAuthRetry }) {
         <button type="button" style={buttonStyle} onClick={downloadTemplate} disabled={locked}>Download Excel Template</button>
         <label>Upload Completed Template{" "}
           <input key={inputKey} type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" disabled={locked}
-            onChange={(event) => { setFile(event.target.files?.[0] || null); setPreview(null); setRows([]); setDecisions({}); setMessage(""); setReport(null); }} />
+          onChange={(event) => {
+            setFile(event.target.files?.[0] || null); setRegister(null); setPreview(null); setRows([]); setDecisions({});
+            setNumericGroupReviewed(false);
+            setEntityPlan({ regions: [], suppliers: [], plant_types: [] });
+            setAuditReconciliation({ regions: [], suppliers: [], plant_types: [] });
+            setReconciliationOpen(false); setMessage(""); setReport(null);
+          }} />
         </label>
         <button type="button" style={buttonStyle} onClick={previewImport} disabled={locked || !file}>Import Preview</button>
         <button type="button" style={buttonStyle} onClick={() => {
@@ -297,11 +766,69 @@ export default function PlantBulkImport({ onImported, withAuthRetry }) {
       {pending && !preview && !pending.error && <button type="button" style={buttonStyle} disabled={busy} onClick={confirmImport}>Retry same confirmation</button>}
       {message && <p role="status">{message}</p>}
       {report && <ImportReport history={report} />}
+      {(register || preview) && <p>New regions, suppliers and plant types are staged during reconciliation and created only when the final import is confirmed. No user division assignments are changed.</p>}
+      {register && !preview && <section aria-label="Column and region mapping">
+        <h4>Column mapping — {register.sheet.name}</h4>
+        {register.sheetNames.length > 1 && <label>Worksheet{" "}
+          <select value={sheetReviewed ? register.sheet.name : ""} disabled={locked} onChange={(event) => changeSheet(event.target.value)}>
+            {!sheetReviewed && <option value="">Select worksheet</option>}
+            {register.sheetNames.map((name) => <option key={name} value={name}>{name}</option>)}
+          </select>
+        </label>}
+        <p>Review every mapping. Gang, unnamed, Order Type and Business columns are ignored and cannot be selected.</p>
+        {[
+          ["asset_code", "Asset ID"], ["supplier", "Supplier"], ["plant_type", "Plant type"],
+          ["description", "Plant description"], ["machine_reg", "Machine registration"],
+          ["serial_number", "Serial number"], ["divisions", "Divisions / region"],
+        ].map(([field, label]) => <label key={field} style={{ display: "block", marginBottom: 8 }}>
+          {label}{" "}
+          <select value={mapping[field] || ""} disabled={locked} onChange={(event) => {
+            setMapping((previous) => ({ ...previous, [field]: event.target.value }));
+            setNumericGroupReviewed(false);
+            setEntityPlan({ regions: [], suppliers: [], plant_types: [] });
+            if (field === "machine_reg" || field === "serial_number") setMachineReviewed(false);
+          }}>
+            <option value="">Not mapped</option>
+            {register.columns.filter((column) => !column.ignored &&
+              (column.name.toLowerCase() !== "machine" || field === "machine_reg" || field === "serial_number")).map((column) =>
+              <option key={column.index} value={String(column.index)}>{column.name} (column {column.index})</option>)}
+          </select>
+          {mapping[field] && <span> Examples: {columnSamples(register, mapping[field]).join(" | ") || "(blank)"}</span>}
+        </label>)}
+        {register.columns.some((column) => column.name.toLowerCase() === "machine") &&
+          <label><input type="checkbox" checked={machineReviewed} disabled={locked} onChange={(event) => setMachineReviewed(event.target.checked)} />
+            I have checked whether Machine contains registrations or serial numbers, or intentionally left it unmapped.</label>}
+        <button type="button" style={buttonStyle} disabled={locked} onClick={openReconciliation}>
+          Review regions, suppliers and plant types
+        </button>
+      </section>}
       {preview && (
         <div>
           <h4>Import Preview and Reconciliation</h4>
           <p>Total: {preview.length} | New: {preview.filter((row) => !row.existing && !excluded(row)).length} | Existing: {preview.filter((row) => row.existing).length} | Duplicate: {preview.filter((row) => row.duplicate).length} | Errors: {preview.filter((row) => row.errors.length).length} | Selected: {selected.length}</p>
-          <p>Counts may overlap. Existing records default to excluded and every field defaults to retain. Blank accepted or edited optional values clear those fields. Descriptions left blank use the Asset ID.</p>
+          <p>Counts may overlap. Existing records default to excluded and every field defaults to retain. Blank values cannot replace populated fields. Descriptions left blank use the Asset ID.</p>
+          <section aria-label="Final reconciliation summary" style={{ background: "#f8fafc", border: "1px solid #cbd5e1", borderRadius: 6, padding: 12, marginBottom: 12 }}>
+            <h5 style={{ marginTop: 0 }}>Final confirmation summary</h5>
+            {proposed.length === 0 ? <p>No new regions, suppliers or plant types are proposed for selected rows.</p>
+              : <ul>{proposed.map((item, index) => <li key={`${item.kind}-${item.name}-${index}`}>
+                Create {item.kind.replace("_", " ")} "{item.name}" (affects {item.count} source row(s)).
+              </li>)}</ul>}
+            <p>These entries will be created atomically with the selected import and recorded in its audit history. No user access assignments or notification settings will be changed.</p>
+            {proposed.some((item) => item.kind === "regions") && <p>New divisions do not automatically receive notification administrators; assign them separately if alerts are required.</p>}
+          </section>
+          {groupedNumericIds.length > 0 && <section aria-label="Grouped numeric Asset ID review" style={{ background: "#fff7ed", border: "1px solid #fdba74", borderRadius: 6, padding: 12, marginBottom: 12 }}>
+            <h5 style={{ marginTop: 0 }}>Review safely converted numeric Asset IDs ({groupedNumericIds.length})</h5>
+            <p>These values can be represented as decimal text within Excel's 15-significant-digit precision limit. Compare every displayed value with the source register: Excel may already have removed leading zeros. Uncertain or over-precision values remain for individual correction.</p>
+            <details>
+              <summary>Show numeric Asset IDs to review</summary>
+              <ul>{groupedNumericIds.map((item) => <li key={item.row_number}>Excel row {item.row_number}: <code>{item.value}</code></li>)}</ul>
+            </details>
+            <label><input type="checkbox" checked={numericGroupReviewed} disabled={locked}
+              onChange={(event) => setNumericGroupReviewed(event.target.checked)} />
+              I checked these displayed values against the register and accept them as shown.</label>{" "}
+            <button type="button" style={buttonStyle} disabled={locked || !numericGroupReviewed}
+              onClick={acceptGroupedNumericIdentifiers}>Accept displayed numeric IDs and refresh preview</button>
+          </section>}
           {preview.map((row) => {
             const decision = decisions[row.row_number];
             const existing = row.existing_asset;
@@ -312,6 +839,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry }) {
               <article key={row.row_number} style={{ borderTop: "1px solid #cbd5e1", padding: "14px 0" }}>
                 <h5 style={{ margin: "0 0 8px" }}>Excel row {row.row_number}: {source?.original_asset_code}{source?.original_asset_code !== row.asset_code ? ` → comparing ${row.asset_code}` : ""}</h5>
                 <p>{row.existing ? (existing?.is_active ? "Existing machinery" : "Existing inactive machinery: excluded") : "New machinery"}{row.duplicate ? "; duplicate Asset ID in workbook" : ""}{row.errors.length ? `; ${row.errors.join("; ")}` : ""}{row.warnings.length ? `; ${row.warnings.join("; ")}` : ""}</p>
+                {excluded(row) && source && <ReviewInputErrors key={row.row_number} source={source} disabled={locked} onReview={(values) => reviewInput(row.row_number, values)} />}
                 {matches.length > 0 && <div>
                   <p>Possible matching machinery or spelling mistake. Check carefully before creating a new record or selecting one to compare. Selecting a candidate refreshes the preview and resets all earlier choices.</p>
                   {matches.map((asset) => <button key={asset.id} type="button" disabled={locked} style={{ ...buttonStyle, marginRight: 8, marginBottom: 6 }} onClick={() => compareCandidate(row.row_number, asset.asset_code)}>Compare with {asset.asset_code} — {asset.display_name}</button>)}
@@ -333,9 +861,9 @@ export default function PlantBulkImport({ onImported, withAuthRetry }) {
                           <td style={{ padding: 6 }}>{oldValue || "(blank)"}</td><td style={{ padding: 6 }}>{uploaded || "(blank)"}{oldValue !== uploaded ? spelling ? " — possible spelling difference" : " — different" : ""}</td>
                           <td style={{ padding: 6 }}>
                             <select aria-label={`${label} decision for row ${row.row_number}`} value={field.action} disabled={!decision.enabled || locked} onChange={(event) => setField(row.row_number, name, { action: event.target.value })}>
-                              <option value="retain">Retain existing</option><option value="accept">Accept uploaded</option><option value="edit">Edit value</option><option value="disregard">Disregard uploaded</option>
+                              <option value="retain">Retain existing</option><option value="accept" disabled={!!oldValue && !uploaded}>Accept uploaded</option><option value="edit">Edit value</option><option value="disregard">Disregard uploaded</option>
                             </select>
-                            {field.action === "edit" && <input aria-label={`Edited ${label} for row ${row.row_number}`} value={field.value} disabled={!decision.enabled || locked} maxLength={name === "description" ? 500 : 200} onChange={(event) => setField(row.row_number, name, { value: event.target.value })} />}
+                            {field.action === "edit" && <input aria-label={`Edited ${label} for row ${row.row_number}`} list={name === "supplier" ? "plant-suppliers" : name === "plant_type" ? "plant-types" : undefined} value={field.value} disabled={!decision.enabled || locked} maxLength={name === "description" ? 500 : 200} onChange={(event) => setField(row.row_number, name, { value: event.target.value })} />}
                           </td>
                         </tr>;
                       })}</tbody>
@@ -346,7 +874,8 @@ export default function PlantBulkImport({ onImported, withAuthRetry }) {
                 )}
                 {!row.existing && <p>
                   Description: {row.description || row.asset_code}{" | "}Serial number: {row.serial_number || "(blank)"}
-                  {" | "}Machine registration: {row.machine_reg || "(blank)"}{" | "}Proposed divisions: {row.division_names.join(", ") || "(none)"}
+                  {" | "}Machine registration: {row.machine_reg || "(blank)"}{" | "}Supplier: {row.supplier || "(blank)"}
+                  {" | "}Plant type: {row.plant_type || "(blank)"}{" | "}Proposed divisions: {row.division_names.join(", ") || "(none)"}
                 </p>}
               </article>
             );
@@ -357,6 +886,9 @@ export default function PlantBulkImport({ onImported, withAuthRetry }) {
           </div>
         </div>
       )}
+      <EntityReconciliationDialog open={reconciliationOpen} plan={entityPlan}
+        options={{ divisions, suppliers, plantTypes }} onChange={changeEntityDecision}
+        onApply={previewMapped} onCancel={() => setReconciliationOpen(false)} disabled={locked} />
       <PlantImportHistory withAuthRetry={withAuthRetry} />
     </section>
   );

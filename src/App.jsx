@@ -9,6 +9,7 @@ import {
 import { useMaintenanceStatus } from "./useMaintenanceStatus";
 import { shouldShowMaintenance } from "./maintenanceStatus";
 import PlantBulkImport, { PlantAuditHistory } from "./PlantBulkImport";
+import { normalizePlantTypeName } from "./plantImportWorkbook";
 import {
   MAINTENANCE_APP_URL,
   OPEN_APP_LABEL,
@@ -2518,13 +2519,20 @@ function UserManagementPage() {
 function PlantManagementPage() {
   const [divisions, setDivisions] = useState([]);
   const [assets, setAssets] = useState([]);
+  const [suppliers, setSuppliers] = useState([]);
+  const [plantTypes, setPlantTypes] = useState([]);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState("");
   const [divisionFilter, setDivisionFilter] = useState("all");
+  const [plantSearch, setPlantSearch] = useState("");
+  const [supplierFilter, setSupplierFilter] = useState("");
+  const [plantTypeFilter, setPlantTypeFilter] = useState("");
   const [newAssetCode, setNewAssetCode] = useState("");
   const [newDisplayName, setNewDisplayName] = useState("");
   const [newSerialNumber, setNewSerialNumber] = useState("");
   const [newMachineReg, setNewMachineReg] = useState("");
+  const [newSupplier, setNewSupplier] = useState("");
+  const [newPlantType, setNewPlantType] = useState("");
   const [newSelectedDivisionIds, setNewSelectedDivisionIds] = useState([]);
   const [includeOtherDivision, setIncludeOtherDivision] = useState(false);
   const [otherDivisionName, setOtherDivisionName] = useState("");
@@ -2533,6 +2541,8 @@ function PlantManagementPage() {
   const [editDisplayName, setEditDisplayName] = useState("");
   const [editSerialNumber, setEditSerialNumber] = useState("");
   const [editMachineReg, setEditMachineReg] = useState("");
+  const [editSupplier, setEditSupplier] = useState("");
+  const [editPlantType, setEditPlantType] = useState("");
   const [editSelectedDivisionIds, setEditSelectedDivisionIds] = useState([]);
   const [editIncludeOtherDivision, setEditIncludeOtherDivision] = useState(false);
   const [editOtherDivisionName, setEditOtherDivisionName] = useState("");
@@ -2564,11 +2574,20 @@ function PlantManagementPage() {
         throw divisionError;
       }
 
+      const [supplierResult, typeResult] = await Promise.all([
+        withAuthRetry(() => supabase.from("plant_suppliers").select("name").order("name")),
+        withAuthRetry(() => supabase.from("plant_types").select("name").order("name")),
+      ]);
+      if (supplierResult.error) throw supplierResult.error;
+      if (typeResult.error) throw typeResult.error;
+      setSuppliers(supplierResult.data || []);
+      setPlantTypes(typeResult.data || []);
+
       let assetRows = [];
       const { data: primaryAssetRows, error: primaryAssetError } = await withAuthRetry(() =>
         supabase
           .from("plant_assets")
-          .select("id, asset_code, display_name, serial_number, machine_reg, division_id, is_active, created_at")
+          .select("id, asset_code, display_name, serial_number, machine_reg, supplier, plant_type, division_id, is_active, created_at")
           .order("asset_code", { ascending: true })
       );
 
@@ -2580,7 +2599,7 @@ function PlantManagementPage() {
         const { data: legacyAssetRows, error: legacyAssetError } = await withAuthRetry(() =>
           supabase
             .from("plant_assets")
-            .select("id, asset_code, display_name, division_id, is_active, created_at")
+            .select("id, asset_code, display_name, supplier, plant_type, division_id, is_active, created_at")
             .order("asset_code", { ascending: true })
         );
 
@@ -2702,6 +2721,30 @@ function PlantManagementPage() {
     return insertedDivision.id;
   }
 
+  async function resolveCatalogName(kind, value) {
+    const name = value.trim().replace(/\s+/g, " ");
+    if (!name) return null;
+    const options = kind === "supplier" ? suppliers : plantTypes;
+    const normalizeName = kind === "plant_type" ? normalizePlantTypeName
+      : (candidate) => candidate.trim().replace(/\s+/g, " ").toLowerCase();
+    const normalized = normalizeName(name);
+    const match = options.find((item) => normalizeName(item.name) === normalized);
+    if (match) return match.name;
+    const table = kind === "supplier" ? "plant_suppliers" : "plant_types";
+    const { data, error } = await withAuthRetry(() => supabase.from(table).insert({ name }).select("name").single());
+    if (error) {
+      if (error.code !== "23505") throw error;
+      const result = await withAuthRetry(() => supabase.from(table).select("name"));
+      if (result.error) throw result.error;
+      const existing = result.data.find((item) => normalizeName(item.name) === normalized);
+      if (!existing) throw error;
+      return existing.name;
+    }
+    if (kind === "supplier") setSuppliers((previous) => [...previous, data]);
+    else setPlantTypes((previous) => [...previous, data]);
+    return data.name;
+  }
+
   async function resolveDivisionIdsForSave({ selectedDivisionIds, includeOther, otherName }) {
     const ids = Array.from(new Set((selectedDivisionIds || []).filter(Boolean)));
     if (includeOther) {
@@ -2747,6 +2790,8 @@ function PlantManagementPage() {
       }
 
       const primaryDivisionId = divisionIdsForInsert[0];
+      const supplier = await resolveCatalogName("supplier", newSupplier);
+      const plantType = await resolveCatalogName("plant_type", newPlantType);
 
       let insertedAsset = null;
       const { data: insertedAssetPrimary, error: insertAssetPrimaryError } = await withAuthRetry(() =>
@@ -2757,6 +2802,8 @@ function PlantManagementPage() {
             display_name: displayName || assetCode,
             serial_number: serialNumber || null,
             machine_reg: machineReg || null,
+            supplier,
+            plant_type: plantType,
             division_id: primaryDivisionId,
             is_active: true,
           })
@@ -2775,6 +2822,8 @@ function PlantManagementPage() {
             .insert({
               asset_code: assetCode,
               display_name: displayName || assetCode,
+              supplier,
+              plant_type: plantType,
               division_id: primaryDivisionId,
               is_active: true,
             })
@@ -2810,6 +2859,8 @@ function PlantManagementPage() {
       setNewDisplayName("");
       setNewSerialNumber("");
       setNewMachineReg("");
+      setNewSupplier("");
+      setNewPlantType("");
       setNewSelectedDivisionIds([]);
       setIncludeOtherDivision(false);
       setOtherDivisionName("");
@@ -2828,6 +2879,8 @@ function PlantManagementPage() {
     setEditDisplayName(assetRow.display_name || "");
     setEditSerialNumber(assetRow.serial_number || "");
     setEditMachineReg(assetRow.machine_reg || "");
+    setEditSupplier(assetRow.supplier || "");
+    setEditPlantType(assetRow.plant_type || "");
     setEditSelectedDivisionIds(Array.isArray(assetRow.division_ids) ? assetRow.division_ids : []);
     setEditIncludeOtherDivision(false);
     setEditOtherDivisionName("");
@@ -2840,6 +2893,8 @@ function PlantManagementPage() {
     setEditDisplayName("");
     setEditSerialNumber("");
     setEditMachineReg("");
+    setEditSupplier("");
+    setEditPlantType("");
     setEditSelectedDivisionIds([]);
     setEditIncludeOtherDivision(false);
     setEditOtherDivisionName("");
@@ -2879,6 +2934,8 @@ function PlantManagementPage() {
       }
 
       const primaryDivisionId = divisionIdsForUpdate[0];
+      const supplier = await resolveCatalogName("supplier", editSupplier);
+      const plantType = await resolveCatalogName("plant_type", editPlantType);
 
       const { error: updatePrimaryError } = await withAuthRetry(() =>
         supabase
@@ -2888,6 +2945,8 @@ function PlantManagementPage() {
             display_name: displayName || assetCode,
             serial_number: serialNumber || null,
             machine_reg: machineReg || null,
+            supplier,
+            plant_type: plantType,
             division_id: primaryDivisionId,
           })
           .eq("id", assetRow.id)
@@ -2904,6 +2963,8 @@ function PlantManagementPage() {
             .update({
               asset_code: assetCode,
               display_name: displayName || assetCode,
+              supplier,
+              plant_type: plantType,
               division_id: primaryDivisionId,
             })
             .eq("id", assetRow.id)
@@ -2979,10 +3040,11 @@ function PlantManagementPage() {
   }
 
   const filteredAssets = assets.filter((item) => {
-    if (divisionFilter === "all") {
-      return true;
-    }
-    return Array.isArray(item.division_ids) && item.division_ids.includes(divisionFilter);
+    return (divisionFilter === "all" || (Array.isArray(item.division_ids) && item.division_ids.includes(divisionFilter)))
+      && (!supplierFilter || item.supplier === supplierFilter)
+      && (!plantTypeFilter || item.plant_type === plantTypeFilter)
+      && [item.asset_code, item.display_name, item.serial_number, item.machine_reg, item.supplier, item.plant_type]
+        .some((value) => String(value || "").toLowerCase().includes(plantSearch.trim().toLowerCase()));
   });
 
   return (
@@ -3002,7 +3064,7 @@ function PlantManagementPage() {
         }}
       >
         <h3 style={{ marginTop: 0 }}>Add Plant Item</h3>
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr 1fr auto", gap: 10 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 10 }}>
           <input
             type="text"
             placeholder="Asset ID"
@@ -3031,6 +3093,12 @@ function PlantManagementPage() {
             onChange={(e) => setNewMachineReg(e.target.value)}
             style={{ padding: 10, borderRadius: 6, border: "1px solid #ddd" }}
           />
+          <input type="text" list="plant-suppliers" placeholder="Supplier (optional)" value={newSupplier}
+            onChange={(e) => setNewSupplier(e.target.value)} style={{ padding: 10, borderRadius: 6, border: "1px solid #ddd" }} />
+          <input type="text" list="plant-types" placeholder="Plant type (optional)" value={newPlantType}
+            onChange={(e) => setNewPlantType(e.target.value)} style={{ padding: 10, borderRadius: 6, border: "1px solid #ddd" }} />
+          <datalist id="plant-suppliers">{suppliers.map((item) => <option key={item.name} value={item.name} />)}</datalist>
+          <datalist id="plant-types">{plantTypes.map((item) => <option key={item.name} value={item.name} />)}</datalist>
           <button
             onClick={addPlantAsset}
             disabled={loading}
@@ -3089,7 +3157,8 @@ function PlantManagementPage() {
         </div>
       </div>
 
-      <PlantBulkImport onImported={loadPlantData} withAuthRetry={withAuthRetry} />
+      <PlantBulkImport onImported={loadPlantData} withAuthRetry={withAuthRetry} divisions={divisions}
+        suppliers={suppliers} plantTypes={plantTypes} />
 
       <div style={{ marginBottom: 12 }}>
         <label style={{ marginRight: 8, fontWeight: 600 }}>Division:</label>
@@ -3104,6 +3173,13 @@ function PlantManagementPage() {
               {division.name}
             </option>
           ))}
+        </select>
+        {" "}<input aria-label="Search plant" placeholder="Search plant" value={plantSearch} onChange={(e) => setPlantSearch(e.target.value)} />
+        {" "}<select aria-label="Filter by supplier" value={supplierFilter} onChange={(e) => setSupplierFilter(e.target.value)}>
+          <option value="">All suppliers</option>{suppliers.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}
+        </select>
+        {" "}<select aria-label="Filter by plant type" value={plantTypeFilter} onChange={(e) => setPlantTypeFilter(e.target.value)}>
+          <option value="">All plant types</option>{plantTypes.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}
         </select>
       </div>
 
@@ -3121,7 +3197,7 @@ function PlantManagementPage() {
         </div>
       )}
 
-      <div style={{ border: "1px solid #e5e7eb", borderRadius: 8, overflow: "hidden" }}>
+      <div style={{ border: "1px solid #e5e7eb", borderRadius: 8, overflowX: "auto" }}>
         <table style={{ width: "100%", borderCollapse: "collapse" }}>
           <thead>
             <tr style={{ backgroundColor: "#f9fafb" }}>
@@ -3129,6 +3205,8 @@ function PlantManagementPage() {
               <th style={{ textAlign: "left", padding: 10 }}>Plant Description</th>
               <th style={{ textAlign: "left", padding: 10 }}>Serial Number</th>
               <th style={{ textAlign: "left", padding: 10 }}>Machine Reg</th>
+              <th style={{ textAlign: "left", padding: 10 }}>Supplier</th>
+              <th style={{ textAlign: "left", padding: 10 }}>Plant Type</th>
               <th style={{ textAlign: "left", padding: 10 }}>Divisions</th>
               <th style={{ textAlign: "left", padding: 10 }}>Action</th>
             </tr>
@@ -3186,6 +3264,12 @@ function PlantManagementPage() {
                     ) : (
                       assetRow.machine_reg || "-"
                     )}
+                  </td>
+                  <td style={{ padding: 10 }}>
+                    {isEditing ? <input aria-label="Edit supplier" list="plant-suppliers" value={editSupplier} onChange={(e) => setEditSupplier(e.target.value)} /> : assetRow.supplier || "-"}
+                  </td>
+                  <td style={{ padding: 10 }}>
+                    {isEditing ? <input aria-label="Edit plant type" list="plant-types" value={editPlantType} onChange={(e) => setEditPlantType(e.target.value)} /> : assetRow.plant_type || "-"}
                   </td>
                   <td style={{ padding: 10 }}>
                     {isEditing ? (
