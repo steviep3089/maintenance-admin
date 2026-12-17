@@ -345,6 +345,31 @@ export function groupedNumericAssetIds(register, mapping, rows) {
   return result.sort((left, right) => left.row_number - right.row_number);
 }
 
+const possibleSerialMessage = "Machine Reg value may be a serial number; review its destination.";
+
+export function groupedMachineValueRows(rows) {
+  return rows.filter((row) => row.input_errors?.some((error) =>
+    error.field === "machine_reg" && error.message === possibleSerialMessage));
+}
+
+export function applyMachineValueDecisions(rows, choices) {
+  return rows.map((row) => {
+    const choice = choices[row.row_number];
+    if (!choice) return row;
+    if (!["serial", "registration"].includes(choice) || !groupedMachineValueRows([row]).length) {
+      throw new Error(`Row ${row.row_number} is not available for grouped machine value review.`);
+    }
+    if (choice === "serial" && row.serial_number) throw new Error(`Row ${row.row_number} already has a serial number. Review it individually.`);
+    return {
+      ...row,
+      serial_number: choice === "serial" ? row.machine_reg : row.serial_number,
+      machine_reg: choice === "serial" ? "" : row.machine_reg,
+      input_errors: row.input_errors.filter((error) =>
+        error.field !== "machine_reg" || error.message !== possibleSerialMessage),
+    };
+  });
+}
+
 export async function readPlantWorkbook(file) {
   const register = await readPlantRegister(file);
   if (register.sheet.name !== "Plant Import" || headers.slice(0, 5).some((header, index) => register.columns[index]?.name !== header)) {

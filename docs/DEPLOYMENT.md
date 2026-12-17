@@ -93,7 +93,9 @@ select the intended sheet; the Guide sheet is never imported.
 The `Machine` heading is never automatically assigned; an administrator must
 confirm registration, serial number or intentional exclusion. Region values are reconciled per upload. Exact matches ignoring case and
 surrounding whitespace are suggested, but the administrator must accept every
-decision. Unmatched regions can be linked to another searchable division, staged
+decision individually or use the explicit "Accept all exact matches" action.
+The guided review offers a single-decision card and a searchable, paginated
+list; leaving or returning to a step retains the reviewed choices. Unmatched regions can be linked to another searchable division, staged
 for creation under the existing `divisions` structure, or disregarded/deferred.
 Non-exact suggestions may use spelling or shared name components, but never link
 automatically; the administrator must decide whether the areas are the same.
@@ -113,6 +115,18 @@ and slash separators, so register variants such as `Tanker_Bowser` resolve to
 the catalogue name `Tanker / Bowser`. Potential spelling conflicts require
 explicit review before a separate entry can be created. Existing machinery is
 not backfilled.
+
+The machinery review groups eligible numeric Asset IDs and possible serial
+numbers for explicit checking. Each possible serial value can be kept as a
+registration or moved to an empty serial-number field; other validation errors
+remain. Missing IDs, duplicate or possible matching records, and other errors
+are grouped separately. Issue counts distinguish decisions from affected rows;
+numeric IDs count as one group decision, while other categories count each
+affected record. Records can be searched and paged. The final confirmation
+summarises selected changes, additions and exclusions and links excluded rows
+back to review. Counts are based on the preview and are revalidated on saving.
+The final confirmation is a separate step, and no data is written while
+moving through the review screens.
 
 New divisions become visible through the existing authenticated `divisions`
 read policy and appear in normal Maintenance division selectors and reports.

@@ -8,10 +8,47 @@ import { fileURLToPath } from "node:url";
 import ExcelJS from "exceljs-hardened";
 import { PGlite } from "@electric-sql/pglite";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
-import { columnSamples, groupedNumericAssetIds, mappedValueGroups, normalizePlantTypeName, makePlantTemplate, readPlantWorkbook, readPlantRegister, mapPlantRegister, regionValues, makeErrorReport, makeReconciliationReport, makeReconciliationWorkbook, summarizeReconciliation } from "../src/plantImportWorkbook.js";
+import { applyMachineValueDecisions, columnSamples, groupedMachineValueRows, groupedNumericAssetIds, mappedValueGroups, normalizePlantTypeName, makePlantTemplate, readPlantWorkbook, readPlantRegister, mapPlantRegister, regionValues, makeErrorReport, makeReconciliationReport, makeReconciliationWorkbook, summarizeReconciliation } from "../src/plantImportWorkbook.js";
+import { confirmationSummary, exclusionReasons, machineryIssues, machineryStatus } from "../src/plantImportReview.js";
 
 const divisions = [{ name: "Midlands" }, { name: "North" }, { name: "South" }];
 const asFile = (bytes, name = "plant.xlsx") => new File([bytes], name);
+
+test("machinery review separates issue items from affected records and counts selected changes", () => {
+  const fieldChoices = () => Object.fromEntries(["description", "serial_number", "machine_reg", "supplier", "plant_type"].map((field) => [field, { action: "retain", value: "" }]));
+  const existing = { is_active: true, asset_code: "OLD", description: "Roller", serial_number: null, machine_reg: null, supplier: "Internal", plant_type: null, division_names: ["North"] };
+  const row = (number, overrides = {}) => ({ row_number: number, asset_code: `A${number}`, errors: [], warnings: [], duplicate: false, existing: false, existing_asset: null, potential_matches: [], division_names: ["North"], ...overrides });
+  const preview = [
+    row(2), row(3, { existing: true, existing_asset: existing, supplier: "Internal", division_names: ["North", "South"] }),
+    row(4, { existing: true, existing_asset: existing, description: "Roller" }),
+    row(5, { errors: ["Asset ID is required", "Machine Reg value may be a serial number; review its destination."], asset_code: "" }),
+    row(6, { duplicate: true }), row(7, { potential_matches: [{ asset_code: "OLD" }] }),
+    row(8, { existing: true, existing_asset: existing, supplier: "INTERNAL" }),
+  ];
+  const choices = Object.fromEntries(preview.map((item) => [item.row_number, { enabled: true, add_divisions: false, fields: fieldChoices() }]));
+  choices[3].add_divisions = true;
+  choices[7].enabled = false;
+  choices[8].fields.supplier = { action: "edit", value: " internal " };
+  const rows = preview.map((item) => ({ row_number: item.row_number, asset_code: item.asset_code }));
+  rows[3].input_errors = [{ field: "machine_reg", message: "Machine Reg value may be a serial number; review its destination." }];
+  const issues = machineryIssues(preview, rows, [], [rows[3]], choices);
+  assert.equal(issues.serial.length, 1);
+  assert.equal(issues.missing.length, 1);
+  assert.equal(issues.duplicates.length, 2);
+  assert.equal(issues.other.length, 0);
+  assert.equal(new Set(Object.values(issues).flat().map((item) => item.row_number)).size, 3);
+  assert.deepEqual(confirmationSummary(preview, choices, { suppliers: [{ name: "Internal" }], plantTypes: [] }),
+    { created: 1, updated: 1, unchanged: 2, excluded: 3, divisions: 1 });
+  assert.equal(machineryStatus(preview[5], choices[7]), "Needs review");
+  assert.match(exclusionReasons(preview[4], choices[6]).join(" "), /Duplicate/);
+  assert.match(exclusionReasons(preview[5], choices[7]).join(" "), /Possible matching/);
+  const warning = row(9, { warnings: ["Potential duplicate serial number"] });
+  const warningDecision = { 9: { enabled: true, add_divisions: false, fields: fieldChoices() } };
+  assert.equal(machineryIssues([warning], [{ row_number: 9, asset_code: "A9" }], [], [], warningDecision).duplicates.length, 1);
+  assert.equal(machineryStatus(warning, warningDecision[9]), "Needs review");
+  assert.equal(machineryIssues([warning], [{ row_number: 9, asset_code: "A9" }], [], [], warningDecision, { 9: true }).duplicates.length, 0);
+  assert.equal(machineryStatus(warning, warningDecision[9], true), "Ready");
+});
 
 test("workbook archive globbing works with the patched minimatch override", async () => {
   const require = createRequire(import.meta.resolve("exceljs-hardened"));
@@ -102,6 +139,25 @@ test("long machine registration values require registration-versus-serial review
   const rows = mapPlantRegister(register, register.mapping);
   assert.equal(rows[0].machine_reg, "12345678");
   assert.match(rows[0].input_errors[0].message, /may be a serial number/);
+});
+
+test("grouped machine review keeps unrelated errors and never overwrites a serial number", async () => {
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet("Register");
+  sheet.addRow(["Asset ID", "Machine Reg", "Serial Number", "Divisions"]);
+  sheet.addRow([217076, "12345678", "", "North"]);
+  sheet.addRow(["ASSET-2", "SERIAL12345", "", "North"]);
+  sheet.addRow(["ASSET-3", "12345679", "EXISTING", "North"]);
+  const register = await readPlantRegister(asFile(await workbook.xlsx.writeBuffer()));
+  const rows = mapPlantRegister(register, register.mapping);
+  assert.equal(groupedMachineValueRows(rows).length, 3);
+  const reviewed = applyMachineValueDecisions(rows, { 2: "registration", 3: "serial" });
+  assert.equal(reviewed[0].machine_reg, "12345678");
+  assert.ok(reviewed[0].input_errors.some((error) => error.field === "asset_code"));
+  assert.equal(reviewed[1].machine_reg, "");
+  assert.equal(reviewed[1].serial_number, "SERIAL12345");
+  assert.equal(groupedMachineValueRows(reviewed).length, 1);
+  assert.throws(() => applyMachineValueDecisions(rows, { 4: "serial" }), /already has a serial/);
 });
 
 test("blank and ignored-only rows do not count as machinery records", async () => {
