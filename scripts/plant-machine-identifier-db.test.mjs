@@ -747,3 +747,114 @@ test("removing allocation preserves machinery, history, grants and normal import
     await db.close();
   }
 });
+
+test("existing confirmation rejects duplicate Asset IDs even when one row is excluded", async () => {
+  const db = await setup();
+  try {
+    const reference = randomUUID();
+    const rows = [
+      row("DUPLICATE-TEST", { row_number: 2, action: "create" }),
+      row(" duplicate-test ", { row_number: 3, action: "exclude", exclusion_reason: "Excluded by administrator" }),
+    ];
+    await assert.rejects(confirmReconciled(db, reference, rows), /invalid rows|duplicate/i);
+    assert.equal((await db.query("select count(*)::int as n from public.plant_assets where asset_code='DUPLICATE-TEST'")).rows[0].n, 0);
+    assert.equal((await db.query("select count(*)::int as n from public.plant_import_history where reference=$1", [reference])).rows[0].n, 0);
+  } finally {
+    await db.close();
+  }
+});
+
+test("selected-only validation retains exclusions, idempotency and uniqueness", async () => {
+  const db = await setup();
+  try {
+    await db.exec("reset role; set role plant_deployer");
+    await db.exec(await readFile(new URL("../supabase/sql/plant-import/20261218_remove_asset_id_generation.sql", import.meta.url), "utf8"));
+    await db.exec(`reset role; set role authenticated; set request.jwt.claim.sub = '${admin}';`);
+    const functionInfo = async () => (await db.query(`
+      select pg_get_functiondef(p.oid) as definition, p.proowner, p.proacl
+      from pg_proc p where p.oid = 'public.confirm_plant_import_legacy(uuid,jsonb)'::regprocedure
+    `)).rows[0];
+    const deploymentGrants = async () => (await db.query(`
+      select a.grantor, a.admin_option, a.inherit_option, a.set_option
+      from pg_auth_members a where a.roleid='plant_import_executor'::regrole
+        and a.member='plant_deployer'::regrole order by a.grantor
+    `)).rows;
+    const beforeFunction = await functionInfo();
+    const beforeGrants = await deploymentGrants();
+    await db.exec("reset role; set role plant_deployer");
+    await db.exec(await readFile(new URL("../supabase/sql/plant-import/20261219_plant_duplicate_selection.sql", import.meta.url), "utf8"));
+    await db.exec(`reset role; set role authenticated; set request.jwt.claim.sub = '${admin}';`);
+    const migratedFunction = await functionInfo();
+    assert.equal(migratedFunction.proowner, beforeFunction.proowner);
+    assert.deepEqual(migratedFunction.proacl, beforeFunction.proacl);
+    assert.deepEqual(await deploymentGrants(), beforeGrants);
+    const privileges = (await db.query(`
+      select has_function_privilege('authenticated', 'public.confirm_plant_import_with_duplicates(uuid,jsonb,jsonb,jsonb)', 'execute') as authenticated,
+        has_function_privilege('anon', 'public.confirm_plant_import_with_duplicates(uuid,jsonb,jsonb,jsonb)', 'execute') as anon,
+        has_function_privilege('service_role', 'public.confirm_plant_import_with_duplicates(uuid,jsonb,jsonb,jsonb)', 'execute') as service_role
+    `)).rows[0];
+    assert.deepEqual(privileges, { authenticated: true, anon: false, service_role: false });
+    const reference = randomUUID();
+    const rows = [
+      row("DUPLICATE-TEST", { row_number: 2, action: "create", machine_identifier: "TEST-SERIAL" }),
+      row(" duplicate-test ", { row_number: 3, action: "exclude", exclusion_reason: "Excluded by administrator", machine_identifier: "TEST-SERIAL" }),
+      row("DUPLICATE-TEST", { row_number: 4, action: "exclude", exclusion_reason: "Excluded by administrator", machine_identifier: "TEST-SERIAL" }),
+    ];
+    const report = await confirmReconciled(db, reference, rows);
+    assert.deepEqual(report.map((item) => item.outcome), ["created", "excluded", "excluded"]);
+    assert.deepEqual(await confirmReconciled(db, reference, rows), report);
+    const saved = (await db.query("select request_rows, report from public.plant_import_history where reference=$1", [reference])).rows[0];
+    assert.deepEqual(saved.request_rows, rows);
+    assert.deepEqual(saved.report, report);
+    assert.equal((await db.query("select count(*)::int as n from public.plant_assets where asset_code='DUPLICATE-TEST'")).rows[0].n, 1);
+    await assert.rejects(confirmReconciled(db, randomUUID(), [
+      row("DUP-SELECTED", { row_number: 4, action: "create" }),
+      row(" dup-selected ", { row_number: 5, action: "create" }),
+    ]), /invalid rows|duplicate/i);
+    assert.equal((await db.query("select count(*)::int as n from public.plant_assets where asset_code='DUP-SELECTED'")).rows[0].n, 0);
+    await assert.rejects(confirmReconciled(db, reference, [rows[0]]), /reference already used/i);
+    const auditRows = [
+      row("AUDITED-1", { row_number: 20, action: "create", machine_identifier: "SAME-ID" }),
+      row("AUDITED-1", { row_number: 21, action: "exclude", machine_identifier: "SAME-ID" }),
+    ];
+    const audit = auditRows.map((item) => ({
+      row_number: item.row_number,
+      source: row("AUDITED-1", { row_number: item.row_number, machine_identifier: "SAME-ID" }),
+      group_rows: [20, 21], selected_rows: [20], existing: [],
+      action: "keep", fields: {}, automatic: true,
+    }));
+    const auditedReference = randomUUID();
+    const submitAudited = async (records, decisions) => (await db.query(
+      "select public.confirm_plant_import_with_duplicates($1::uuid, $2::jsonb, $3::jsonb, $4::jsonb) as result",
+      [auditedReference, JSON.stringify(records), JSON.stringify({ regions: [], suppliers: [], plant_types: [] }), JSON.stringify(decisions)],
+    )).rows[0].result;
+    const auditedReport = await submitAudited(auditRows, audit);
+    assert.deepEqual(auditedReport.map((item) => item.duplicate_resolution), audit);
+    assert.deepEqual(auditedReport.map((item) => item.outcome), ["created", "exact_duplicate"]);
+    assert.deepEqual(await submitAudited(auditRows, audit), auditedReport);
+    await assert.rejects(submitAudited(auditRows, audit.map((item) => ({ ...item, automatic: false }))), /different duplicate resolution/i);
+    await assert.rejects(submitAudited(auditRows, audit.map((item) => item.row_number === 21
+      ? { ...item, source: { ...item.source, description: "Different" } } : item)), /invalid duplicate resolution audit/i);
+    assert.deepEqual((await db.query("select report from public.plant_import_history where reference=$1", [auditedReference])).rows[0].report, auditedReport);
+    await db.exec(`set request.jwt.claim.sub = '${user}';`);
+    await assert.rejects(confirmReconciled(db, randomUUID(), [
+      row("UNAUTHORISED-1", { action: "create" }),
+    ]), /not authorised/i);
+    await db.exec(`set request.jwt.claim.sub = '${admin}';`);
+    await db.exec("reset role; set role plant_deployer");
+    await db.exec(await readFile(new URL("../supabase/sql/plant-import/20261219_plant_duplicate_selection_rollback.sql", import.meta.url), "utf8"));
+    await db.exec(`reset role; set role authenticated; set request.jwt.claim.sub = '${admin}';`);
+    assert.deepEqual(await functionInfo(), beforeFunction);
+    assert.deepEqual(await deploymentGrants(), beforeGrants);
+    assert.deepEqual((await db.query("select report from public.plant_import_history where reference=$1", [auditedReference])).rows[0].report, auditedReport);
+    assert.deepEqual(await confirmReconciled(db, reference, rows), report);
+    assert.deepEqual((await db.query("select request_rows, report from public.plant_import_history where reference=$1", [reference])).rows[0], saved);
+    assert.equal((await db.query("select count(*)::int as n from public.plant_assets where asset_code='DUPLICATE-TEST'")).rows[0].n, 1);
+    await assert.rejects(confirmReconciled(db, randomUUID(), [
+      row("ROLLBACK-DUP", { row_number: 10, action: "create" }),
+      row("ROLLBACK-DUP", { row_number: 11, action: "exclude" }),
+    ]), /invalid rows|duplicate/i);
+  } finally {
+    await db.close();
+  }
+});

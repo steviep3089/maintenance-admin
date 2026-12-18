@@ -62,7 +62,7 @@ test("machinery review separates issue items from affected records and counts se
   assert.equal(issues.other.length, 0);
   assert.equal(new Set(Object.values(issues).flat().map((item) => item.row_number)).size, 3);
   assert.deepEqual(confirmationSummary(preview, choices, { suppliers: [{ name: "Internal" }], plantTypes: [] }),
-    { created: 1, updated: 1, unchanged: 2, excluded: 3, divisions: 1 });
+    { created: 1, updated: 1, unchanged: 2, excluded: 3, consolidated: 0, divisions: 1 });
   assert.equal(machineryStatus(preview[5], choices[7]), "Requires review");
   assert.match(exclusionReasons(preview[4], choices[6]).join(" "), /Duplicate/);
   assert.match(exclusionReasons(preview[5], choices[7]).join(" "), /Possible matching/);
@@ -91,7 +91,7 @@ test("excluded missing IDs do not count as outstanding and combined updates stay
   assert.equal(confirmationSummary([update], decisions, { suppliers: [], plantTypes: [] }).updated, 1);
   const same = { ...update, description: "Roller", serial_number: "SERIAL", machine_reg: "REG", machine_identifier: "OLD-OTHER" };
   assert.deepEqual(confirmationSummary([same], { 3: { enabled: false } }, { suppliers: [], plantTypes: [] }),
-    { created: 0, updated: 0, unchanged: 1, excluded: 0, divisions: 0 });
+    { created: 0, updated: 0, unchanged: 1, excluded: 0, consolidated: 0, divisions: 0 });
 });
 
 test("workbook archive globbing works with the patched minimatch override", async () => {

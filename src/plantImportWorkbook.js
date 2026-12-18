@@ -397,7 +397,8 @@ export function makeReconciliationReport(results, preview, sourceRows, reconcili
     return [
       ["Import reference", first.batch_id, "Recorded at", first.recorded_at, "Administrator ID", first.actor_id],
       ["Rows reviewed", summary.reviewed, "Created", summary.created, "Updated", summary.updated],
-      ["Additional divisions", summary.divisions, "Exact duplicates skipped", summary.duplicates, "Excluded", summary.excluded],
+      ["Additional divisions", summary.divisions, "Exact duplicates consolidated", summary.duplicates, "Excluded", summary.excluded],
+      ["Other consolidated rows", summary.consolidated],
       ["Field decisions disregarded", summary.disregarded, "Field decisions retained", summary.retained],
       ...reconciliationRows(reconciliation),
       ...reportRows(results),
@@ -433,6 +434,7 @@ export function summarizeReconciliation(report) {
       ? Math.max(0, (row.after?.division_names?.length || 0) - 1)
       : (row.after?.added_division_names?.length || 0)), 0),
     duplicates: report.filter((row) => row.outcome === "exact_duplicate").length,
+    consolidated: report.filter((row) => row.outcome === "consolidated").length,
     excluded: report.filter((row) => row.outcome === "excluded").length,
     disregarded: countAction("disregard"),
     retained: countAction("retain"),
@@ -442,12 +444,13 @@ export function summarizeReconciliation(report) {
 function reportRows(report) {
   return [
     ["Excel row", "Uploaded Asset ID", "Matched Asset ID", "Generated Asset ID", "Outcome", "Import reference", "Recorded at", "Administrator ID",
-      "Uploaded values", "Previous values", "Replacement values", "Field decisions", "Reasons"],
+      "Uploaded values", "Previous values", "Replacement values", "Field decisions", "Reasons", "Duplicate resolution"],
     ...report.map((row) => [
       row.row_number, row.uploaded_asset_code, row.asset_code, row.asset_id_generated ? "Yes" : "No", row.outcome, row.batch_id, row.recorded_at, row.actor_id,
       row.uploaded ? JSON.stringify(row.uploaded) : "",
       row.before ? JSON.stringify(row.before) : "", row.after ? JSON.stringify(row.after) : "",
       row.decisions ? JSON.stringify(row.decisions) : "", (row.reasons || []).join("; "),
+      row.duplicate_resolution ? JSON.stringify(row.duplicate_resolution) : "",
     ]),
   ];
 }
@@ -459,12 +462,12 @@ export async function makeReconciliationWorkbook(history) {
   const summary = summarizeReconciliation(history.report);
   sheet.addRow(["Import reference", history.reference, "Recorded at", history.occurred_at, "Administrator ID", history.actor_id]);
   sheet.addRow(["Rows reviewed", String(summary.reviewed), "Created", String(summary.created), "Updated", String(summary.updated)]);
-  sheet.addRow(["Additional divisions", String(summary.divisions), "Exact duplicates skipped", String(summary.duplicates), "Excluded", String(summary.excluded)]);
+  sheet.addRow(["Additional divisions", String(summary.divisions), "Exact duplicates consolidated", String(summary.duplicates), "Excluded", String(summary.excluded), "Other consolidated", String(summary.consolidated)]);
   sheet.addRow(["Field decisions disregarded", String(summary.disregarded), "Field decisions retained", String(summary.retained)]);
   reportRows(history.report).forEach((row) => sheet.addRow(row.map((value) => String(value ?? ""))));
   sheet.columns.forEach((column) => { column.width = 25; column.numFmt = "@"; });
   sheet.getRow(5).font = { bold: true };
-  sheet.autoFilter = `A5:M${Math.max(5, sheet.rowCount)}`;
+  sheet.autoFilter = `A5:N${Math.max(5, sheet.rowCount)}`;
   if (history.reconciliation) {
     const decisions = workbook.addWorksheet("Structure reconciliation", { views: [{ state: "frozen", ySplit: 1 }] });
     reconciliationRows(history.reconciliation).forEach((row) => decisions.addRow(row.map((value) => String(value ?? ""))));

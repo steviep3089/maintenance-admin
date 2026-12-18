@@ -3213,7 +3213,7 @@ function PlantManagementPage() {
       </div>
 
       <PlantBulkImport onImported={loadPlantData} withAuthRetry={withAuthRetry} divisions={divisions}
-        suppliers={suppliers} plantTypes={plantTypes} />
+        suppliers={suppliers} plantTypes={plantTypes} assets={assets} />
 
       <div style={{ marginBottom: 12 }}>
         <label style={{ marginRight: 8, fontWeight: 600 }}>Division:</label>

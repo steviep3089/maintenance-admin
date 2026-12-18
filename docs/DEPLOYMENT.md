@@ -199,6 +199,26 @@ concurrent allocation, confirmation retries and conflicting manual Asset IDs;
 repeat these checks on a representative non-production environment before release.
 In-memory PGlite tests do not establish multi-session concurrency.
 
+The guided duplicate-resolution release also requires
+`supabase/sql/plant-import/20261219_plant_duplicate_selection.sql`, after the
+identifier and allocator-removal migrations and before deploying its portal.
+Run `node --test scripts\plant-duplicate-groups.test.mjs` as well. Rehearse the
+migration and its adjacent rollback with the authorised deployment role on a
+representative non-production database. The migration preserves existing role
+memberships and validates selected rows separately from excluded source rows;
+the existing unique index, transaction locks, RLS and administrator checks
+remain in force. It records source rows, original mapped cells, existing
+comparison values and resolution decisions in import history and exports.
+Reports are operational data, not a stored copy of the workbook.
+
+Before rolling back, resolve pending confirmations and return to a portal
+version that does not call `confirm_plant_import_with_duplicates`; then apply
+`20261219_plant_duplicate_selection_rollback.sql`. It retains machinery,
+assignments and historical reports, including duplicate-resolution metadata,
+but restores the earlier confirmation behavior that rejects duplicate Asset IDs
+even when one source row is excluded. Rollback does not undo imports. Do not
+deploy or run either SQL script without separate production authorisation.
+
 The subsequent `20261218_remove_asset_id_generation.sql` removes the allocator
 RPC and its sequence without modifying existing records or historical reports.
 Rehearse it with the authorised deployment role and deploy it alongside the

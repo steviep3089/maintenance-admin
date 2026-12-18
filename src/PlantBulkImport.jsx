@@ -4,6 +4,8 @@ import { columnSamples, convertedNumericIdentifiers, downloadBlob, makeErrorRepo
 import { confirmationSummary, exclusionReasons, hasInvalidEdit, isExcluded as excluded, isUnchangedExisting, machineryIssues, machineryStatus } from "./plantImportReview";
 import { confirmationErrorMessage, PlantImportValidationError, plantImportErrorMessage } from "./plantImportErrors";
 import { assetIdSuggestions, hasDistinctIdentifiers, primaryIdentifier } from "./plantIdentifiers";
+import { canAutomaticallyConsolidate, duplicateGroups, resolveDuplicateGroup } from "./plantDuplicateGroups";
+import PlantDuplicateResolution from "./PlantDuplicateResolution";
 import "./PlantBulkImport.css";
 
 const buttonStyle = { padding: "9px 14px", borderRadius: 6, border: "1px solid #cbd5e1", cursor: "pointer" };
@@ -330,6 +332,27 @@ function initialDecision(row) {
   };
 }
 
+function safePreviewRows(parsed, reconciliation, divisions) {
+  const newNames = Object.fromEntries(Object.entries(reconciliation).map(([kind, entries]) => [
+    kind, new Set(entries.filter((entry) => entry.action === "create").map((entry) =>
+      reconcileKey(kind, entry.new_name || ""))),
+  ]));
+  if (!divisions.length && parsed.some((row) => row.divisions)) {
+    throw new Error("No existing divisions are available to prepare the preview.");
+  }
+  return parsed.map((row) => {
+    const intended = row.divisions.split(",").map((name) => name.trim()).filter(Boolean);
+    const safeDivisions = intended.filter((name) => !newNames.regions.has(reconcileKey("regions", name)));
+    const previewDivisions = safeDivisions.length ? safeDivisions : divisions.length ? [divisions[0].name] : [];
+    return {
+      ...row,
+      divisions: previewDivisions.join(", "),
+      supplier: newNames.suppliers.has(reconcileKey("suppliers", row.supplier)) ? "" : row.supplier,
+      plant_type: newNames.plant_types.has(reconcileKey("plant_types", row.plant_type)) ? "" : row.plant_type,
+    };
+  });
+}
+
 function ReviewInputErrors({ source, disabled, onReview }) {
   const primary = primaryIdentifier(source).field;
   const editable = [["asset_code", "Asset ID"], ["description", "Plant description"], [primary, "Machine Reg / Serial Number"],
@@ -426,7 +449,7 @@ function ImportReport({ history }) {
   return <div>
     <p>{history.occurred_at} — administrator {history.actor_id} — reference {history.reference}</p>
     <p>Reviewed: {summary.reviewed} | Created: {summary.created} | Updated: {summary.updated} | Additional divisions: {summary.divisions} |
-      Exact duplicates skipped: {summary.duplicates} | Excluded: {summary.excluded} | Disregarded fields: {summary.disregarded} | Retained fields: {summary.retained}</p>
+      Exact duplicates consolidated: {summary.duplicates} | Other consolidated: {summary.consolidated} | Excluded: {summary.excluded} | Disregarded fields: {summary.disregarded} | Retained fields: {summary.retained}</p>
     <button type="button" style={buttonStyle} onClick={downloadCsv}>Download CSV</button>{" "}
     <button type="button" style={buttonStyle} onClick={downloadExcel}>Download Excel</button>
     {errorMessage && <p role="status">{errorMessage}</p>}
@@ -446,7 +469,7 @@ function ImportReport({ history }) {
     </details>}
     <details><summary>View reconciliation report</summary>
       <div style={{ overflowX: "auto" }}><table>
-        <thead><tr>{["Excel row", "Uploaded ID", "Matched ID", "Generated", "Outcome", "Uploaded", "Previous", "Replacement", "Decisions", "Reasons"]
+        <thead><tr>{["Excel row", "Uploaded ID", "Matched ID", "Generated", "Outcome", "Uploaded", "Previous", "Replacement", "Decisions", "Reasons", "Duplicate resolution"]
           .map((heading) => <th key={heading}>{heading}</th>)}</tr></thead>
         <tbody>{history.report.map((row) => <tr key={row.row_number}>
           <td>{row.row_number}</td><td>{row.uploaded_asset_code}</td><td>{row.asset_code}</td><td>{row.asset_id_generated ? "Yes" : "No"}</td><td>{row.outcome}</td>
@@ -454,6 +477,7 @@ function ImportReport({ history }) {
           <td><pre>{JSON.stringify(row.before, null, 2)}</pre></td>
           <td><pre>{JSON.stringify(row.after, null, 2)}</pre></td>
           <td><pre>{JSON.stringify(row.decisions, null, 2)}</pre></td><td>{(row.reasons || []).join("; ")}</td>
+          <td><pre>{row.duplicate_resolution ? JSON.stringify(row.duplicate_resolution, null, 2) : ""}</pre></td>
         </tr>)}</tbody>
       </table></div>
     </details>
@@ -565,14 +589,16 @@ function ColumnMappingEditor({ file, register, mapping, sheetReviewed, disabled,
   </section>;
 }
 
-export default function PlantBulkImport({ onImported, withAuthRetry, divisions, suppliers, plantTypes }) {
+export default function PlantBulkImport({ onImported, withAuthRetry, divisions, suppliers, plantTypes, assets = [] }) {
   const [file, setFile] = useState(null);
   const [register, setRegister] = useState(null);
   const [mapping, setMapping] = useState({});
   const [sheetReviewed, setSheetReviewed] = useState(false);
   const [stage, setStage] = useState(1);
   const [reviewSummary, setReviewSummary] = useState({ rows: [] });
-  const [reviewedConflicts, setReviewedConflicts] = useState({});
+  const [storedReviewedConflicts, setReviewedConflicts] = useState({});
+  const [duplicateDecisions, setDuplicateDecisions] = useState({});
+  const [automaticChecks, setAutomaticChecks] = useState([]);
   const [machineSearch, setMachineSearch] = useState("");
   const [machineStatus, setMachineStatus] = useState("all");
   const [machineView, setMachineView] = useState("attention");
@@ -582,8 +608,8 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
   const [entityPlan, setEntityPlan] = useState({ regions: [], suppliers: [], plant_types: [] });
   const [auditReconciliation, setAuditReconciliation] = useState({ regions: [], suppliers: [], plant_types: [] });
   const [rows, setRows] = useState([]);
-  const [preview, setPreview] = useState(null);
-  const [decisions, setDecisions] = useState({});
+  const [rawPreview, setPreview] = useState(null);
+  const [storedDecisions, setDecisions] = useState({});
   const [report, setReport] = useState(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
@@ -602,6 +628,64 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
   });
   const confirming = useRef(false);
   const scrollToRow = useRef(null);
+  const sourceCells = (source) => new Map(source.map(({ row_number }) => [row_number, Object.fromEntries(
+    ["asset_code", "description", "machine_identifier", "machine_reg", "serial_number", "supplier", "plant_type", "divisions"].map((field) => [
+      field, mapping[field] && register ? String(register.sheet.getRow(row_number).getCell(Number(mapping[field])).value ?? "") : "",
+    ]),
+  )]));
+  const rawRows = sourceCells(rows);
+  const groups = duplicateGroups(rows, rawPreview || [], assets, rawRows);
+  const groupResolutions = Object.fromEntries(groups.flatMap((group) => {
+    const saved = duplicateDecisions[group.key];
+    if (saved?.action === "defer") return [];
+    if (saved) return [[group.key, saved]];
+    if (canAutomaticallyConsolidate(group, automaticChecks)) return [[group.key, {
+      ...resolveDuplicateGroup(group, "keep", [group.spreadsheet[0].row.row_number]), automatic: true,
+    }]];
+    return [];
+  }));
+  const groupByRow = new Map(groups.flatMap((group) => group.spreadsheet.map(({ row }) => [row.row_number, group])));
+  const preview = rawPreview?.map((row) => {
+    const group = groupByRow.get(row.row_number);
+    const resolution = group && groupResolutions[group.key];
+    const selected = resolution?.selected.includes(row.row_number);
+    return resolution ? {
+      ...row,
+      duplicate: false,
+      ...(selected && resolution.selected.length === 1 ? resolution.fields : {}),
+      ...(selected && resolution.selected.length === 1 && "divisions" in resolution.fields
+        ? { division_names: resolution.fields.divisions.split(",").map((name) => name.trim()).filter(Boolean) } : {}),
+    } : row;
+  });
+  const decisions = { ...storedDecisions };
+  const reviewedConflicts = { ...storedReviewedConflicts };
+  for (const group of groups) {
+    const resolution = groupResolutions[group.key];
+    if (!resolution) continue;
+    for (const { row } of group.spreadsheet) {
+      const current = storedDecisions[row.row_number];
+      const checked = preview?.find((item) => item.row_number === row.row_number);
+      if (!current || !checked) continue;
+      const selected = resolution.selected.includes(row.row_number);
+      const choices = { ...current.fields };
+      if (selected && checked.existing_asset?.is_active && !resolution.automatic) {
+        for (const [field] of fields) {
+          if (field in resolution.fields && resolution.fields[field]?.trim()) {
+            choices[field] = { action: "edit", value: resolution.fields[field] };
+          }
+        }
+      }
+      decisions[row.row_number] = {
+        ...current,
+        enabled: selected && (!resolution.automatic || !checked.existing || current.enabled),
+        excluded: !selected,
+        consolidated: !selected && (resolution.automatic || resolution.action === "combine"),
+        fields: choices,
+        add_divisions: selected && resolution.action === "combine" && checked.existing ? true : current.add_divisions,
+      };
+      if (selected) reviewedConflicts[row.row_number] = true;
+    }
+  }
 
   useEffect(() => {
     if (stage !== 4 || scrollToRow.current === null) return;
@@ -621,6 +705,8 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
     setStage(1);
     setReviewSummary({ rows: [] });
     setReviewedConflicts({});
+    setDuplicateDecisions({});
+    setAutomaticChecks([]);
     setMachineSearch("");
     setMachineStatus("all");
     setMachineView("attention");
@@ -651,25 +737,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
   }
 
   async function preparePreview(parsed, reconciliation = auditReconciliation, requireNewAssetIdRow = null) {
-    const newNames = Object.fromEntries(Object.entries(reconciliation).map(([kind, entries]) => [
-      kind,
-      new Set(entries.filter((entry) => entry.action === "create").map((entry) =>
-        reconcileKey(kind, entry.new_name || ""))),
-    ]));
-    if (!divisions.length && parsed.some((row) => row.divisions)) {
-      throw new Error("No existing divisions are available to prepare the preview.");
-    }
-    const safeRows = parsed.map((row) => {
-      const intended = row.divisions.split(",").map((name) => name.trim()).filter(Boolean);
-      const safeDivisions = intended.filter((name) => !newNames.regions.has(reconcileKey("regions", name)));
-      const previewDivisions = safeDivisions.length ? safeDivisions : divisions.length ? [divisions[0].name] : [];
-      return {
-        ...row,
-        divisions: previewDivisions.join(", "),
-        supplier: newNames.suppliers.has(reconcileKey("suppliers", row.supplier)) ? "" : row.supplier,
-        plant_type: newNames.plant_types.has(reconcileKey("plant_types", row.plant_type)) ? "" : row.plant_type,
-      };
-    });
+    const safeRows = safePreviewRows(parsed, reconciliation, divisions);
     const { data, error } = await supabase.rpc("preview_plant_import", { p_rows: safeRows });
     if (error) throw error;
     if (!Array.isArray(data) || data.length !== parsed.length || data.some((row) =>
@@ -691,8 +759,24 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
         plant_type: source.plant_type,
       };
     });
+    const candidates = duplicateGroups(parsed, displayData, assets, sourceCells(parsed))
+      .filter((group) => group.identical && !group.existing.length)
+      .map((group) => group.spreadsheet[0].row);
+    let checks = [];
+    if (candidates.length) {
+      const { data: result, error: checkError } = await supabase.rpc("preview_plant_import", {
+        p_rows: safePreviewRows(candidates, reconciliation, divisions),
+      });
+      if (checkError) throw checkError;
+      if (!Array.isArray(result) || result.length !== candidates.length || result.some((item) =>
+        !Array.isArray(item.errors) || !Array.isArray(item.warnings) || !Array.isArray(item.potential_matches))) {
+        throw new Error("Invalid automatic consolidation preview response.");
+      }
+      checks = result;
+    }
+    setAutomaticChecks(checks);
     setDecisions(Object.fromEntries(displayData.map((row) => {
-      const previousRow = preview?.find((item) => item.row_number === row.row_number);
+      const previousRow = rawPreview?.find((item) => item.row_number === row.row_number);
       const previousSource = rows.find((item) => item.row_number === row.row_number);
       const nextSource = parsed.find((item) => item.row_number === row.row_number);
       const unchanged = previousRow && JSON.stringify(previousRow) === JSON.stringify(row)
@@ -700,12 +784,26 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
       return [row.row_number, unchanged && decisions[row.row_number] ? decisions[row.row_number] : initialDecision(row)];
     })));
     setReviewedConflicts(Object.fromEntries(displayData.filter((row) => {
-      const previousRow = preview?.find((item) => item.row_number === row.row_number);
+      const previousRow = rawPreview?.find((item) => item.row_number === row.row_number);
       const previousSource = rows.find((item) => item.row_number === row.row_number);
       const nextSource = parsed.find((item) => item.row_number === row.row_number);
       return reviewedConflicts[row.row_number] && JSON.stringify(previousRow) === JSON.stringify(row) &&
         JSON.stringify(previousSource) === JSON.stringify(nextSource);
     }).map((row) => [row.row_number, true])));
+    setDuplicateDecisions((previous) => {
+      const next = { ...previous };
+      for (const group of groups) {
+        const changed = group.spreadsheet.some(({ row }) => {
+          const number = row.row_number;
+          return JSON.stringify(rows.find((item) => item.row_number === number)) !==
+              JSON.stringify(parsed.find((item) => item.row_number === number)) ||
+            JSON.stringify(rawPreview?.find((item) => item.row_number === number)) !==
+              JSON.stringify(displayData.find((item) => item.row_number === number));
+        });
+        if (changed) next[group.key] = { action: "defer" };
+      }
+      return next;
+    });
     setRows(parsed);
     setPreview(displayData);
   }
@@ -752,6 +850,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
       setPreview(null);
       setDecisions({});
       setReviewedConflicts({});
+      setDuplicateDecisions({});
     }
     setStage(3);
   }
@@ -852,6 +951,55 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
     } finally { setBusy(false); }
   }
 
+  async function applyDuplicateDecision(group, resolution) {
+      const selectedRows = group.spreadsheet.filter(({ row }) => resolution.selected.includes(row.row_number))
+        .map(({ row }) => ({ ...row, ...(resolution.selected.length === 1 ? resolution.fields : {}) }));
+      if (selectedRows.some((row) => !row.divisions.trim())) {
+        throw new PlantImportValidationError("Enter at least one division for each selected record.");
+      }
+      if (selectedRows.length) {
+        const groupNumbers = new Set(group.spreadsheet.map(({ row }) => row.row_number));
+        const existingIds = new Set(group.existing.map(({ asset }) => asset.id));
+        const otherRows = rows.filter((row) => !groupNumbers.has(row.row_number)).map((row) => {
+          const otherGroup = groupByRow.get(row.row_number);
+          const otherDecision = otherGroup && groupResolutions[otherGroup.key];
+          return otherDecision?.selected.length === 1 && otherDecision.selected.includes(row.row_number)
+            ? { ...row, ...otherDecision.fields } : row;
+        });
+        const changedGroups = duplicateGroups([...selectedRows, ...otherRows], [], assets);
+        if (changedGroups.some((candidate) =>
+          candidate.spreadsheet.some(({ row }) => resolution.selected.includes(row.row_number)) &&
+          (candidate.spreadsheet.some(({ row }) => !groupNumbers.has(row.row_number)) ||
+            candidate.existing.some(({ asset }) => !existingIds.has(asset.id))))) {
+          throw new PlantImportValidationError("These changes match another record. Correct the identifier and review the affected records.");
+        }
+        const { data, error } = await supabase.rpc("preview_plant_import", {
+          p_rows: safePreviewRows(selectedRows, auditReconciliation, divisions),
+        });
+        if (error) throw error;
+        if (!Array.isArray(data) || data.length !== selectedRows.length || data.some((row) => !Array.isArray(row.errors))) {
+          throw new Error("Invalid duplicate resolution preview response.");
+        }
+        if (data.some((row) => row.duplicate || row.errors.length)) {
+          throw new PlantImportValidationError("Correct the selected records' Asset IDs, divisions and other values before accepting this decision.");
+        }
+        if (data.some((row) => row.warnings?.some((warning) =>
+          /^Potential duplicate (serial number|registration|machine identifier)/i.test(warning) &&
+          !rawPreview.find((previous) => previous.row_number === row.row_number)?.warnings.includes(warning)))) {
+          throw new PlantImportValidationError("This identifier may match other machinery. Correct it or refresh the preview to review the match.");
+        }
+        if (data.some((row) => row.potential_matches?.some((match) => !existingIds.has(match.id) &&
+          !rawPreview.find((previous) => previous.row_number === row.row_number)?.potential_matches.some((old) => old.id === match.id)))) {
+          throw new PlantImportValidationError("A possible machinery match has changed. Refresh the preview and review this group again.");
+        }
+        if (data.some((row) => JSON.stringify(row.existing_asset) !==
+          JSON.stringify(rawPreview.find((previous) => previous.row_number === row.row_number)?.existing_asset))) {
+          throw new PlantImportValidationError("Existing machinery has changed. Refresh the machinery preview and review this group again.");
+        }
+      }
+      setDuplicateDecisions((previous) => ({ ...previous, [group.key]: resolution }));
+  }
+
   function changeEntityDecision(kind, index, update) {
     setEntityPlan((previous) => ({
       ...previous,
@@ -865,12 +1013,16 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
   }
 
   function setDecision(rowNumber, update) {
+    const group = groupByRow.get(rowNumber);
+    if (group) setDuplicateDecisions((previous) => ({ ...previous, [group.key]: { action: "defer" } }));
     setDecisions((previous) => ({
       ...previous, [rowNumber]: { ...previous[rowNumber], ...update },
     }));
   }
 
   function setField(rowNumber, name, update) {
+    const group = groupByRow.get(rowNumber);
+    if (group) setDuplicateDecisions((previous) => ({ ...previous, [group.key]: { action: "defer" } }));
     setDecisions((previous) => ({
       ...previous,
       [rowNumber]: {
@@ -884,6 +1036,11 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
     if (confirming.current) return;
     if (pending?.error) { setMessage(pending.error); return; }
     if (!pending) {
+      if (groups.some((group) => !groupResolutions[group.key])) {
+        setMessage("Resolve or exclude every duplicate group before importing.");
+        setStage(4);
+        return;
+      }
       const unresolved = selected.find((row) => issueNumbers.has(row.row_number));
       if (unresolved) {
         setMessage("Resolve the outstanding issue or exclude this record before importing.");
@@ -904,10 +1061,13 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
       const requestRows = pending ? [] : preview.map((row) => {
         const decision = decisions[row.row_number];
         const included = !excluded(row) && decision?.enabled && !decision?.excluded;
+        const group = groupByRow.get(row.row_number);
+        const resolution = group && groupResolutions[group.key];
         const requestRow = {
           ...sourceByNumber.get(row.row_number),
+          ...(included && resolution?.selected.length === 1 ? resolution.fields : {}),
           action: included ? (row.existing ? "update" : "create") : "exclude",
-          ...(decision?.excluded ? { exclusion_reason: "Excluded by administrator" } : {}),
+          ...(decision?.excluded && !decision?.consolidated ? { exclusion_reason: "Excluded by administrator" } : {}),
           ...(row.existing && row.existing_asset?.is_active
             ? { expected: row.existing_asset, fields: decision.fields, add_divisions: decision.add_divisions } : {}),
         };
@@ -924,11 +1084,55 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
         }
         return requestRow;
       });
+      if (!pending) {
+        const selectedRows = requestRows.filter((row) => row.action !== "exclude");
+        if (selectedRows.length) {
+          const { data: checked, error: previewError } = await supabase.rpc("preview_plant_import", {
+            p_rows: safePreviewRows(selectedRows, auditReconciliation, divisions),
+          });
+          if (previewError) throw previewError;
+          if (!Array.isArray(checked) || checked.length !== selectedRows.length || checked.some((row) =>
+            !Array.isArray(row.errors) || !Array.isArray(row.warnings) || !Array.isArray(row.potential_matches))) {
+            throw new Error("Invalid final import preview response.");
+          }
+          const changed = checked.some((row, index) => {
+            const source = selectedRows[index];
+            const previous = rawPreview.find((item) => item.row_number === row.row_number);
+            const group = groupByRow.get(row.row_number);
+            const knownIds = new Set([...(previous?.potential_matches || []).map((item) => item.id),
+              ...(group?.existing || []).map(({ asset }) => asset.id)]);
+            return row.duplicate || row.errors.length ||
+              (source.action === "create" && row.existing) ||
+              (source.action === "update" && JSON.stringify(source.expected) !== JSON.stringify(row.existing_asset)) ||
+              row.potential_matches.some((item) => !knownIds.has(item.id)) ||
+              row.warnings.some((warning) => /^Potential duplicate (serial number|registration|machine identifier)/i.test(warning) &&
+                !previous?.warnings.includes(warning));
+          });
+          if (changed) {
+            throw new PlantImportValidationError("Machinery or possible matches have changed. Return to review, refresh the preview and resolve any new issues.");
+          }
+        }
+      }
       const confirmedReconciliation = pending?.reconciliation || markAppliedCreations(auditReconciliation, requestRows);
+      const duplicateAudit = groups.flatMap((group) => {
+        const resolution = groupResolutions[group.key];
+        if (!resolution) return [];
+        return group.spreadsheet.map(({ row }) => ({
+          row_number: row.row_number,
+          source: { ...row, original_cells: rawRows.get(row.row_number) },
+          group_rows: resolution.sourceRows,
+          selected_rows: resolution.selected,
+          existing: group.existing.map(({ asset, row: existingRow }) => ({ id: asset.id, ...existingRow })),
+          action: resolution.action,
+          fields: resolution.fields,
+          automatic: !!resolution.automatic,
+        }));
+      });
       request = pending || {
         reference: crypto.randomUUID(),
         reconciliation: confirmedReconciliation,
         rows: requestRows,
+        duplicateAudit,
       };
       const { data: identity, error: identityError } = await supabase.auth.getUser();
       if (identityError) throw identityError;
@@ -939,9 +1143,14 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
       setPending(request);
       request.reconciliation = request.reconciliation || { regions: [], suppliers: [], plant_types: [] };
       submitted = true;
-      const { data, error } = await supabase.rpc("confirm_plant_import_reconciled", {
-        p_reference: request.reference, p_rows: request.rows, p_reconciliation: request.reconciliation,
-      });
+      const hasDuplicateAudit = Array.isArray(request.duplicateAudit);
+      const { data, error } = await supabase.rpc(
+        hasDuplicateAudit ? "confirm_plant_import_with_duplicates" : "confirm_plant_import_reconciled",
+        {
+          p_reference: request.reference, p_rows: request.rows, p_reconciliation: request.reconciliation,
+          ...(hasDuplicateAudit ? { p_duplicate_audit: request.duplicateAudit } : {}),
+        },
+      );
       if (error) throw error;
       if (!Array.isArray(data) || data.length !== request.rows.length) throw new Error("The server returned an unexpected reconciliation response.");
       setReport({
@@ -998,10 +1207,18 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
   const summary = confirmationSummary(preview || [], decisions, { suppliers, plantTypes });
   const issues = machineryIssues(preview || [], rows, groupedNumericIds, decisions, reviewedConflicts);
   const issueNumbers = new Set(Object.values(issues).flat().map((row) => row.row_number));
-  const issueDecisionCount = Object.values(issues).reduce((total, group) => total + group.length, 0);
+  const readyCreated = selected.filter((row) => !row.existing && !issueNumbers.has(row.row_number)).length;
+  const readyUpdated = selected.filter((row) => row.existing && !issueNumbers.has(row.row_number) &&
+    confirmationSummary([row], decisions, { suppliers, plantTypes }).updated > 0).length;
+  const unresolvedGroups = groups.filter((group) => !groupResolutions[group.key]);
+  const unresolvedGroupRows = new Set(unresolvedGroups.flatMap((group) => group.spreadsheet.map(({ row }) => row.row_number)));
+  const issueDecisionCount = unresolvedGroups.length + new Set(
+    [...issues.numeric, ...issues.missing, ...issues.other]
+      .filter((row) => !unresolvedGroupRows.has(row.row_number)).map((row) => row.row_number),
+  ).size;
   const excludedCount = (preview || []).filter((row) =>
-    decisions[row.row_number]?.excluded ||
-    (!issueNumbers.has(row.row_number) && (excluded(row) || (!decisions[row.row_number]?.enabled && !isUnchangedExisting(row))))).length;
+    !decisions[row.row_number]?.consolidated && (decisions[row.row_number]?.excluded ||
+    (!issueNumbers.has(row.row_number) && (excluded(row) || (!decisions[row.row_number]?.enabled && !isUnchangedExisting(row)))))).length;
   const filteredMachinery = (preview || []).filter((row) => {
     const source = sourceByNumber.get(row.row_number);
     const query = machineSearch.trim().toLowerCase();
@@ -1009,8 +1226,8 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
     const chosen = !excluded(row) && decision?.enabled && !decision?.excluded;
     const matchesView = machineView === "all" || (machineView === "attention" && issueNumbers.has(row.row_number)) ||
       (machineView === "ready" && chosen && !issueNumbers.has(row.row_number)) ||
-      (machineView === "new" && chosen && !row.existing) ||
-      (machineView === "updated" && chosen && row.existing &&
+      (machineView === "new" && chosen && !row.existing && !issueNumbers.has(row.row_number)) ||
+      (machineView === "updated" && chosen && row.existing && !issueNumbers.has(row.row_number) &&
         confirmationSummary([row], decisions, { suppliers, plantTypes }).updated > 0) ||
       (machineView === "excluded" && !chosen && (decision?.excluded || (!issueNumbers.has(row.row_number) && !isUnchangedExisting(row))));
     return matchesView && (machineStatus === "all" || machineryStatus(row, decision, reviewedConflicts[row.row_number]) === machineStatus) &&
@@ -1061,6 +1278,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
           <input key={inputKey} type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" disabled={locked}
           onChange={(event) => {
             setFile(event.target.files?.[0] || null); setRegister(null); setPreview(null); setRows([]); setDecisions({});
+            setDuplicateDecisions({});
             setReviewSummary({ rows: [] }); setSheetReviewed(false);
             setEntityPlan({ regions: [], suppliers: [], plant_types: [] });
             setAuditReconciliation({ regions: [], suppliers: [], plant_types: [] });
@@ -1098,7 +1316,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
           {stage === 4 && <><p className="plant-import-eyebrow">STEP 3 OF 4</p><h4>Review machinery</h4>
           <div className="plant-import-summary-grid">
             {[["Total machinery", preview.length, "all"], ["Ready to import", selected.filter((row) => !issueNumbers.has(row.row_number)).length, "ready"],
-              ["New machinery", summary.created, "new"], ["Existing machinery updated", summary.updated, "updated"],
+              ["New machinery", readyCreated, "new"], ["Existing machinery updated", readyUpdated, "updated"],
               ["Decisions required", issueDecisionCount, "attention"], ["Excluded machinery", excludedCount, "excluded"]].map(([label, count, filter]) =>
               <button type="button" className="plant-import-stat-button" key={filter} onClick={() => { setMachineView(filter); setMachineStatus("all"); setMachinePage(0); }}>
                 <span>{label}</span><strong>{count}</strong></button>)}
@@ -1115,7 +1333,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
                 ["New suppliers", uniqueProposed.filter((item) => item.kind === "suppliers").length],
                 ["New plant types", uniqueProposed.filter((item) => item.kind === "plant_types").length],
                 ["Additional division assignments", summary.divisions], ["Unchanged records", summary.unchanged],
-                ["Excluded records", summary.excluded]].map(([label, count]) =>
+                ["Consolidated records", summary.consolidated], ["Excluded records", summary.excluded]].map(([label, count]) =>
                 <div key={label}><span>{label}</span><strong>{count}</strong></div>)}
             </div>
             {issueDecisionCount > 0 && <p>{issueDecisionCount} {issueDecisionCount === 1 ? "decision is" : "decisions are"} outstanding across {issueNumbers.size} {issueNumbers.size === 1 ? "record" : "records"}.{" "}
@@ -1123,8 +1341,8 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
             {uniqueProposed.length > 0 && <details><summary>View new regions, suppliers and plant types</summary>
               <ul>{uniqueProposed.map((item) => <li key={`${item.kind}-${item.name}`}>{entityLabels[item.kind]}: {item.name}</li>)}</ul></details>}
             {summary.excluded > 0 && <details><summary>View excluded records and reasons</summary>
-              <ul>{preview.filter((row) => decisions[row.row_number]?.excluded || excluded(row) ||
-                (!decisions[row.row_number]?.enabled && !isUnchangedExisting(row))).map((row) =>
+              <ul>{preview.filter((row) => !decisions[row.row_number]?.consolidated && (decisions[row.row_number]?.excluded || excluded(row) ||
+                (!decisions[row.row_number]?.enabled && !isUnchangedExisting(row)))).map((row) =>
                 <li key={row.row_number}>Excel row {row.row_number}: {sourceByNumber.get(row.row_number)?.original_asset_code || "(missing Asset ID)"} — {exclusionReasons(row, decisions[row.row_number]).join("; ")}{" "}
                   <StatusBadge status="Excluded" />{" "}
                   <button type="button" className="plant-btn plant-btn-link" disabled={locked} onClick={() => reviewRow(row.row_number)}>Review record</button></li>)}</ul>
@@ -1134,8 +1352,11 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
             {uniqueProposed.some((item) => item.kind === "regions") && <p>New divisions do not automatically receive notification administrators; assign them separately if alerts are required.</p>}
           </section>
           <div className="plant-import-footer"><button type="button" className="plant-btn plant-btn-secondary" disabled={busy} onClick={() => setStage(4)}>Back to machinery</button>
-            <button type="button" className="plant-btn plant-btn-primary" disabled={busy || (!pending && selected.some((row) => issueNumbers.has(row.row_number)))} onClick={confirmImport}>{pending ? "Retry same confirmation" : `Confirm review (${selected.length} selected)`}</button></div></>}
+            <button type="button" className="plant-btn plant-btn-primary" disabled={busy || (!pending && (unresolvedGroups.length > 0 || selected.some((row) => issueNumbers.has(row.row_number))))} onClick={confirmImport}>{pending ? "Retry same confirmation" : `Confirm review (${selected.length} selected)`}</button></div></>}
           {stage === 4 && <><h5 className="plant-import-issues-heading">Outstanding actions</h5>
+          <PlantDuplicateResolution groups={groups} resolutions={groupResolutions} disabled={locked} rawRows={rawRows}
+            onApply={applyDuplicateDecision}
+            onUndo={(group) => setDuplicateDecisions((previous) => ({ ...previous, [group.key]: { action: "defer" } }))} />
           <details className="plant-issue-group">
             <summary>Automatically converted numeric identifiers ({convertedIdentifiers.length}) <StatusBadge status="Accepted" /></summary>
             <p>These values were converted to text as shown. Excel may already have removed leading zeros or formatting; check the original if needed.</p>
@@ -1148,7 +1369,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
               onExclude={() => setDecision(row.row_number, { enabled: false, excluded: true })} />)}
             {!issues.missing.length && <p>None outstanding.</p>}
           </details>
-          {[["numeric", "Identifiers needing correction"], ["duplicates", "Duplicate or conflicting records"], ["other", "Other validation issues"]].map(([kind, label]) =>
+          {[["numeric", "Identifiers needing correction"], ["other", "Other validation issues"]].map(([kind, label]) =>
             <details className="plant-issue-group" key={kind}>
               <summary>{label} ({issues[kind].length}) <StatusBadge status={issues[kind].length ? (kind === "duplicates" ? "Requires review" : "Error") : "Ready"} /></summary>
               {issues[kind].length ? <ul>{issues[kind].map((row) => <li key={row.row_number}>
@@ -1224,7 +1445,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
                   <p>Possible matching machinery or spelling mistake. Check carefully before creating a new record or selecting one to compare. Changed rows will need reviewing again.</p>
                   {matches.map((asset) => <button key={asset.id} type="button" disabled={locked} style={{ ...buttonStyle, marginRight: 8, marginBottom: 6 }} onClick={() => compareCandidate(row.row_number, asset.asset_code)}>Compare with {asset.asset_code} — {asset.display_name}</button>)}
                 </div>}
-                {row.warnings.some((warning) => /^Potential duplicate (serial number|registration|machine identifier)/i.test(warning)) &&
+                {!groupByRow.has(row.row_number) && row.warnings.some((warning) => /^Potential duplicate (serial number|registration|machine identifier)/i.test(warning)) &&
                   <label><input type="checkbox" checked={!!reviewedConflicts[row.row_number]} disabled={locked}
                     onChange={(event) => setReviewedConflicts((previous) => ({ ...previous, [row.row_number]: event.target.checked }))} />
                     I reviewed the potential duplicate identifier.</label>}
@@ -1261,7 +1482,9 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
             <button type="button" className="plant-btn plant-btn-secondary" disabled={busy || !preview.some(excluded)} onClick={downloadErrors}>Download errors</button></div>
             <button type="button" className="plant-btn plant-btn-primary" disabled={busy} onClick={() => {
               const invalid = preview.find((row) => hasInvalidEdit(row, decisions[row.row_number]));
-              if (issues.missing.length) {
+              if (unresolvedGroups.length) {
+                setMessage("Resolve or exclude every duplicate group before continuing.");
+              } else if (issues.missing.length) {
                 setMessage("Choose or enter an Asset ID, or exclude each missing record before continuing.");
               } else if (invalid) {
                 setMessage("A populated field cannot be replaced with a blank value. Retain it or enter a replacement.");

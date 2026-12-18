@@ -52,9 +52,10 @@ export function machineryIssues(preview, rows, numericIds, decisions, reviewedCo
 }
 
 export function confirmationSummary(preview, decisions, catalogues) {
-  const result = { created: 0, updated: 0, unchanged: 0, excluded: 0, divisions: 0 };
+  const result = { created: 0, updated: 0, unchanged: 0, excluded: 0, consolidated: 0, divisions: 0 };
   for (const row of preview) {
     const decision = decisions[row.row_number];
+    if (decision?.consolidated) { result.consolidated++; continue; }
     if (decision?.excluded || isExcluded(row)) { result.excluded++; continue; }
     if (!decision?.enabled) {
       if (isUnchangedExisting(row)) result.unchanged++;
