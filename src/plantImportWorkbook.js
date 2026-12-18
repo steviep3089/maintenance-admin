@@ -239,7 +239,7 @@ export function mappedValueGroups(register, mapping, field) {
     for (const part of parts) {
       const name = part.trim().replace(/\s+/g, " ");
       if (!name) continue;
-      const key = field === "plant_type" ? normalizePlantTypeName(name)
+      const key = field === "plant_type" ? normalizePlantTypeName(name).replace(/\s+/g, "")
         : field === "supplier" ? normalizeSupplierName(name) : normalizeDivisionName(name);
       if (rowKeys.has(key)) continue;
       rowKeys.add(key);

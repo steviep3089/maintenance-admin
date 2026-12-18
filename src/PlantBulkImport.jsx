@@ -1,11 +1,13 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { supabase } from "./supabaseClient";
-import { columnSamples, convertedNumericIdentifiers, downloadBlob, makeErrorReport, makePlantTemplate, makeReconciliationReport, makeReconciliationWorkbook, mappedValueGroups, normalizePlantTypeName, readPlantRegister, mapPlantRegister, summarizeReconciliation } from "./plantImportWorkbook";
+import { columnSamples, convertedNumericIdentifiers, downloadBlob, makeErrorReport, makePlantTemplate, makeReconciliationReport, makeReconciliationWorkbook, mappedValueGroups, readPlantRegister, mapPlantRegister, summarizeReconciliation } from "./plantImportWorkbook";
 import { confirmationSummary, exclusionReasons, hasInvalidEdit, isExcluded as excluded, isUnchangedExisting, machineryIssues, machineryStatus } from "./plantImportReview";
 import { confirmationErrorMessage, PlantImportValidationError, plantImportErrorMessage } from "./plantImportErrors";
-import { assetIdSuggestions, hasDistinctIdentifiers, primaryIdentifier } from "./plantIdentifiers";
+import { assetIdSuggestions, hasDistinctIdentifiers, primaryIdentifier, uniqueExistingIdentifierMatch } from "./plantIdentifiers";
 import { canAutomaticallyConsolidate, duplicateGroups, resolveDuplicateGroup } from "./plantDuplicateGroups";
 import PlantDuplicateResolution from "./PlantDuplicateResolution";
+import { findSavedMapping, reconcileKey } from "./plantImportMappings";
+import PlantImportMappings from "./PlantImportMappings.jsx";
 import "./PlantBulkImport.css";
 
 const buttonStyle = { padding: "9px 14px", borderRadius: 6, border: "1px solid #cbd5e1", cursor: "pointer" };
@@ -35,11 +37,6 @@ function oneEditApart(left, right) {
   return differences + Number(a < left.length || b < right.length) <= 1;
 }
 
-function reconcileKey(kind, value) {
-  if (kind === "plant_types") return normalizePlantTypeName(value);
-  return String(value || "").trim().replace(/\s+/g, " ").toLowerCase();
-}
-
 function targetMatchCount(kind, target, options) {
   const normalizedTarget = String(target || "").trim().replace(/\s+/g, " ").toLowerCase();
   const serverKey = (name) => kind === "plant_types" ? name.toLowerCase().replace(/[_/\s]+/g, "")
@@ -53,7 +50,7 @@ function sharedRegionComponents(left, right) {
   return leftParts.filter((part) => rightParts.has(part));
 }
 
-function createEntityPlan(register, mapping, entityLists) {
+function createEntityPlan(register, mapping, entityLists, savedMappings) {
   return Object.fromEntries(Object.entries({
     regions: ["divisions", entityLists.divisions],
     suppliers: ["supplier", entityLists.suppliers],
@@ -61,22 +58,29 @@ function createEntityPlan(register, mapping, entityLists) {
   }).map(([kind, [field, options]]) => [kind, mappedValueGroups(register, mapping, field).map(({ name, count }) => {
     const key = reconcileKey(kind, name);
     const exact = options.filter((item) => reconcileKey(kind, item.name) === key);
-    const similar = options.filter((item) => reconcileKey(kind, item.name) !== key &&
+    const similar = options.filter((item) => item.is_active !== false && reconcileKey(kind, item.name) !== key &&
       oneEditApart(key, reconcileKey(kind, item.name)));
-    const shared = kind === "regions" ? options.filter((item) => sharedRegionComponents(name, item.name).length > 0) : [];
-    const automatic = exact.length === 1 && targetMatchCount(kind, exact[0].name, options) === 1;
-    const suggested = exact.length === 1 ? exact[0] : exact.length > 1 ? null
+    const shared = kind === "regions" ? options.filter((item) => item.is_active !== false && sharedRegionComponents(name, item.name).length > 0) : [];
+    const saved = findSavedMapping(kind, name, options, savedMappings);
+    const exactAutomatic = exact.length === 1 && exact[0].is_active !== false && targetMatchCount(kind, exact[0].name, options) === 1;
+    const savedAutomatic = exact.length === 0 && saved.status === "valid";
+    const automatic = exactAutomatic || savedAutomatic;
+    const suggested = exact.length === 1 && exact[0].is_active !== false ? exact[0] : exact.length > 0 ? null
       : similar.length === 1 ? similar[0] : shared.length === 1 ? shared[0] : null;
     return {
       source: name,
       affectedRows: count,
-      action: suggested ? "suggested" : "",
-      targetName: suggested?.name || "",
+      action: savedAutomatic ? "existing" : suggested ? "suggested" : "",
+      targetName: savedAutomatic ? saved.target : suggested?.name || "",
       automaticMatch: automatic,
+      savedMatch: savedAutomatic,
+      remember: false,
       reviewed: automatic,
       proposedName: name,
       suggestedName: suggested?.name || "",
-      suggestionReason: exact.length === 1 && !automatic ? "Existing names cannot be matched unambiguously; resolve duplicates or defer this value."
+      suggestionReason: exact.length === 0 && saved.status === "invalid" ? "A saved mapping is missing or ambiguous; choose a current name."
+        : savedAutomatic ? "Previously approved mapping."
+        : exact.length === 1 && !automatic ? "Existing names cannot be matched unambiguously; resolve duplicates or defer this value."
         : exact.length === 1 ? "Exact name after case and whitespace normalization."
         : exact.length > 1 ? "Multiple existing names match after normalization; resolve duplicates or defer this value."
           : similar.length === 1 ? "Possible one-character spelling variation; verify before linking."
@@ -108,7 +112,7 @@ function reconciliationPlanForAudit(plan, entityLists) {
         target_name: action === "link" ? entry.targetName : null,
         new_name: action === "create" ? proposedName : null,
         suggested_name: entry.suggestedName || null,
-        suggestion_reason: entry.automaticMatch ? "Automatically linked: unique exact match." : entry.suggestionReason,
+        suggestion_reason: entry.savedMatch ? "Automatically linked: saved mapping." : entry.automaticMatch ? "Automatically linked: unique exact match." : entry.suggestionReason,
         similar_matches: similarMatches,
         similar_matches_reviewed: action === "create" && (similarMatches.length === 0 || entry.similarMatchesReviewed === true),
       };
@@ -147,7 +151,7 @@ function decisionError(kind, entry, options) {
   const list = entityOptions(kind, options);
   if (!entry.action) return "Choose an action.";
   if (entry.action === "suggested" && !entry.targetName) return "Choose the suggested match.";
-  if (entry.action === "existing" && !list.some((item) => item.name === entry.targetName)) return "Select an existing name.";
+  if (entry.action === "existing" && !list.some((item) => item.name === entry.targetName && item.is_active !== false)) return "Select an active existing name.";
   if (["suggested", "existing"].includes(entry.action) &&
     (list.filter((item) => reconcileKey(kind, item.name) === reconcileKey(kind, entry.targetName)).length !== 1 ||
       targetMatchCount(kind, entry.targetName, list) !== 1)) {
@@ -291,10 +295,15 @@ function EntityReconciliation({ plan, options, onChange, onApply, onBack, disabl
         <label>Existing {entityLabels[current.kind].toLowerCase()}<select value={current.entry.targetName}
           onChange={(event) => onChange(current.kind, current.index, { targetName: event.target.value, reviewed: false })}>
           <option value="">Select a name</option>{entityOptions(current.kind, options)
-            .filter((item) => item.name === current.entry.targetName || item.name.toLowerCase().includes(optionSearch.toLowerCase().trim()))
+            .filter((item) => item.is_active !== false && (item.name === current.entry.targetName || item.name.toLowerCase().includes(optionSearch.toLowerCase().trim())))
             .map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}
         </select></label>
       </div>}
+      {["suggested", "existing"].includes(current.entry.action) && !current.entry.automaticMatch && <label className="plant-import-check">
+        <input type="checkbox" checked={current.entry.remember === true} disabled={disabled}
+          onChange={(event) => onChange(current.kind, current.index, { remember: event.target.checked })} />
+        Remember this mapping for future imports
+      </label>}
       {current.entry.action === "create" && <div className="plant-import-create">
         <label>Edit name<input type="text" maxLength={200} value={current.entry.proposedName}
           onChange={(event) => onChange(current.kind, current.index, { proposedName: event.target.value, similarMatchesReviewed: false, reviewed: false })} /></label>
@@ -590,6 +599,47 @@ function ColumnMappingEditor({ file, register, mapping, sheetReviewed, disabled,
 }
 
 export default function PlantBulkImport({ onImported, withAuthRetry, divisions, suppliers, plantTypes, assets = [] }) {
+  const [savedMappings, setSavedMappings] = useState([]);
+  const [profiles, setProfiles] = useState([]);
+  const [profile, setProfile] = useState("");
+  const [newProfile, setNewProfile] = useState("");
+  const [profileBusy, setProfileBusy] = useState(false);
+  const [mappingError, setMappingError] = useState("");
+  const [mappingLoading, setMappingLoading] = useState(true);
+  const loadMappings = useCallback(async () => {
+    setMappingLoading(true);
+    try {
+      const [mappingsResult, profilesResult] = await Promise.all([
+        supabase.from("plant_import_mappings").select("profile_id,kind,source_key,source_name,target_name"),
+        supabase.from("plant_import_mapping_profiles").select("id,name").order("name"),
+      ]);
+      if (mappingsResult.error) throw mappingsResult.error;
+      if (profilesResult.error) throw profilesResult.error;
+      if (!Array.isArray(mappingsResult.data) || !Array.isArray(profilesResult.data)) throw new Error("Invalid saved mappings response");
+      setSavedMappings(mappingsResult.data);
+      setProfiles(profilesResult.data);
+      setMappingError("");
+    } catch (error) {
+      setMappingError(plantImportErrorMessage(error, "load saved import mappings"));
+      throw error;
+    } finally { setMappingLoading(false); }
+  }, []);
+  useEffect(() => { loadMappings().catch(() => {}); }, [loadMappings]);
+  const profileMappings = savedMappings.filter((item) => item.profile_id === profile);
+  async function createProfile() {
+    setProfileBusy(true);
+    setMappingError("");
+    try {
+      const { data, error } = await supabase.rpc("create_plant_import_mapping_profile", { p_name: newProfile });
+      if (error) throw error;
+      if (typeof data !== "string") throw new Error("Invalid profile response");
+      await loadMappings();
+      setProfile(data);
+      setNewProfile("");
+    } catch (error) {
+      setMappingError(plantImportErrorMessage(error, "create the business-area profile"));
+    } finally { setProfileBusy(false); }
+  }
   const [file, setFile] = useState(null);
   const [register, setRegister] = useState(null);
   const [mapping, setMapping] = useState({});
@@ -844,7 +894,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
     setSheetReviewed(selectedSheetReviewed);
     setReviewSummary({ rows: parsed });
     if (changed) {
-      setEntityPlan(createEntityPlan(selectedRegister, selectedMapping, { divisions, suppliers, plantTypes }));
+      setEntityPlan(createEntityPlan(selectedRegister, selectedMapping, { divisions, suppliers, plantTypes }, profileMappings));
       setAuditReconciliation({ regions: [], suppliers: [], plant_types: [] });
       setRows([]);
       setPreview(null);
@@ -874,7 +924,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
         [reconcileKey("suppliers", entry.source), entry]));
       const typeDecisions = new Map(entityPlan.plant_types.map((entry) =>
         [reconcileKey("plant_types", entry.source), entry]));
-      const parsed = mapPlantRegister(register, mapping, regionDecisions).map((row) => {
+      let parsed = mapPlantRegister(register, mapping, regionDecisions).map((row) => {
         const supplierEntry = supplierDecisions.get(reconcileKey("suppliers", row.supplier));
         const typeEntry = typeDecisions.get(reconcileKey("plant_types", row.plant_type));
         const resolve = (entry, current, kind) => {
@@ -897,6 +947,29 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
         };
         return assetRow;
       });
+      const candidates = parsed.flatMap((row) => {
+        if (row.asset_code || row.input_errors?.length) return [];
+        const asset = uniqueExistingIdentifierMatch(row, assets);
+        return asset ? [{ row: { ...row, asset_code: asset.asset_code }, id: asset.id }] : [];
+      });
+      if (candidates.length) {
+        const { data: checked, error } = await supabase.rpc("preview_plant_import", {
+          p_rows: safePreviewRows(candidates.map((candidate) => candidate.row), auditPlan, divisions),
+        });
+        if (error) throw error;
+        if (!Array.isArray(checked) || checked.length !== candidates.length || checked.some((row) =>
+          !Array.isArray(row.errors) || !Array.isArray(row.warnings) || !Array.isArray(row.potential_matches))) {
+          throw new Error("Invalid existing identifier preview response.");
+        }
+        const accepted = new Map(candidates.flatMap((candidate) => {
+          const item = checked.find((result) => result.row_number === candidate.row.row_number);
+          if (!item || !item.existing || item.existing_asset?.id !== candidate.id ||
+            item.duplicate || item.errors.length || item.warnings.some((warning) =>
+              /^Potential duplicate (serial number|registration|machine identifier)/i.test(warning))) return [];
+          return [[candidate.row.row_number, candidate.row.asset_code]];
+        }));
+        parsed = parsed.map((row) => accepted.has(row.row_number) ? { ...row, asset_code: accepted.get(row.row_number) } : row);
+      }
       await preparePreview(parsed, auditPlan);
       setAuditReconciliation(auditPlan);
       setStage(4);
@@ -1007,7 +1080,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
         if (entryIndex !== index) return entry;
         const changed = ["action", "targetName", "proposedName", "similarMatchesReviewed"]
           .some((key) => key in update && update[key] !== entry[key]);
-        return { ...entry, ...update, ...(changed ? { automaticMatch: false } : {}) };
+        return { ...entry, ...update, ...(changed ? { automaticMatch: false, savedMatch: false, remember: false } : {}) };
       }),
     }));
   }
@@ -1133,6 +1206,10 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
         reconciliation: confirmedReconciliation,
         rows: requestRows,
         duplicateAudit,
+        mappingProfile: profile,
+        rememberedMappings: Object.entries(entityPlan).flatMap(([kind, entries]) => entries
+          .filter((entry) => entry.remember && entry.reviewed && ["suggested", "existing"].includes(entry.action))
+          .map((entry) => ({ kind, source: entry.source, target: entry.targetName }))),
       };
       const { data: identity, error: identityError } = await supabase.auth.getUser();
       if (identityError) throw identityError;
@@ -1144,11 +1221,15 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
       request.reconciliation = request.reconciliation || { regions: [], suppliers: [], plant_types: [] };
       submitted = true;
       const hasDuplicateAudit = Array.isArray(request.duplicateAudit);
+      const hasRememberedMappings = hasDuplicateAudit && Array.isArray(request.rememberedMappings);
       const { data, error } = await supabase.rpc(
-        hasDuplicateAudit ? "confirm_plant_import_with_duplicates" : "confirm_plant_import_reconciled",
+        hasRememberedMappings ? "confirm_plant_import_with_mappings"
+          : hasDuplicateAudit ? "confirm_plant_import_with_duplicates" : "confirm_plant_import_reconciled",
         {
           p_reference: request.reference, p_rows: request.rows, p_reconciliation: request.reconciliation,
           ...(hasDuplicateAudit ? { p_duplicate_audit: request.duplicateAudit } : {}),
+          ...(hasRememberedMappings ? { p_mappings: request.rememberedMappings } : {}),
+          ...(hasRememberedMappings ? { p_profile: request.mappingProfile } : {}),
         },
       );
       if (error) throw error;
@@ -1166,6 +1247,8 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
         : `Reviewed ${data.length} row(s). The report is saved in import history.`;
       try { await onImported(); }
       catch { resultMessage += " The plant list could not be refreshed. Reload the page; if the problem continues, contact your system administrator."; }
+      try { await loadMappings(); }
+      catch { resultMessage += " Saved mappings could not be refreshed. Reload the page before another import."; }
       setMessage(resultMessage);
     } catch (error) {
       setMessage(confirmationErrorMessage(error, request?.reference, submitted));
@@ -1271,6 +1354,22 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
             <span>{index + 1}</span><strong>{label}</strong>
           </div>)}
       </nav>
+      {stage === 1 && <div className="plant-import-help">
+        <label>Business-area profile <select value={profile} disabled={locked || !!register || mappingLoading || profileBusy || !!mappingError}
+          onChange={(event) => setProfile(event.target.value)}>
+          <option value="">Select a business-area profile</option>
+          {profiles.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+        </select></label>
+        <p>Choose the area this entire workbook belongs to. Split mixed-area workbooks before importing. Mappings are never shared between profiles.</p>
+        <label>New business-area profile <input value={newProfile} maxLength={200} disabled={locked || !!register || mappingLoading || profileBusy}
+          onChange={(event) => setNewProfile(event.target.value)} /></label>{" "}
+        <button type="button" className="plant-btn plant-btn-secondary" disabled={locked || !!register || mappingLoading || profileBusy || !newProfile.trim()}
+          onClick={createProfile}>Create profile</button>
+      </div>}
+      {stage === 1 && profile && <PlantImportMappings key={profile} profile={profile} mappings={profileMappings} options={{ regions: divisions, suppliers, plant_types: plantTypes }}
+        onChanged={loadMappings} disabled={locked || !!register || mappingLoading || profileBusy || !!mappingError} />}
+      {mappingError && <p role="alert">{mappingError} <button type="button" className="plant-btn plant-btn-link"
+        disabled={mappingLoading} onClick={() => loadMappings().catch(() => {})}>Retry</button></p>}
       {stage === 1 && <div className="plant-import-upload">
         <div><p className="plant-import-eyebrow">STEP 1 OF 4</p><h4>Upload your spreadsheet</h4>
           <p>Choose an Excel template or an existing machinery register.</p></div>
@@ -1286,9 +1385,9 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
           }} />
         </label>
         <div className="plant-import-footer"><span>.xlsx only · Up to 500 records</span>
-          <button type="button" className="plant-btn plant-btn-primary" onClick={previewImport} disabled={locked || !file}>Proceed to upload</button></div>
+          <button type="button" className="plant-btn plant-btn-primary" onClick={previewImport} disabled={locked || !file || !profile || mappingLoading || profileBusy || !!mappingError}>Proceed to upload</button></div>
       </div>}
-      {stage !== 1 && <div className="plant-import-filebar"><span>{file?.name}</span>
+      {stage !== 1 && <div className="plant-import-filebar"><span>{file?.name}{profile && ` · Business area: ${profiles.find((item) => item.id === profile)?.name || "Selected profile"}`}</span>
         <button type="button" className="plant-btn plant-btn-link" onClick={() => {
           if (pending && !window.confirm("The previous confirmation may have completed. Check import history before abandoning its retry. Continue?")) return;
           try { sessionStorage.removeItem(pendingKey); reset(); setPending(null); setMessage(""); }

@@ -228,6 +228,24 @@ restores exact-only automatic validation, so first return to a compatible portal
 and resolve pending confirmations. Neither script is authorised for production
 until separately approved.
 
+Persistent import mappings require `20261221_plant_import_mappings.sql` after
+the duplicate-refinement migration and before deploying the portal. The
+confirmation wrapper saves explicitly selected mappings atomically with the
+confirmed import; previews never write mappings. Only administrators can read
+or manage mappings, and management changes are recorded separately. Existing
+exact catalogue names take precedence. Saved targets that are missing or
+ambiguous must be reviewed. The current catalogues have no active-status flag.
+Administrators select a named business-area profile for each entire workbook;
+saved mappings and their audit events are scoped to that profile. Mixed-area
+workbooks must be split by business area before import. Previous
+reconciliation history does not identify a profile, so it can only be reviewed
+and individually approved for the selected profile in Manage import mappings;
+it is not automatically converted into saved mappings.
+Rehearse the migration and adjacent rollback before a separately authorised
+release. Rollback requires the previous portal first and retains mapping data,
+events and history. Reapplying after rollback requires a reviewed forward
+script because those tables are intentionally retained.
+
 The subsequent `20261218_remove_asset_id_generation.sql` removes the allocator
 RPC and its sequence without modifying existing records or historical reports.
 Rehearse it with the authorised deployment role and deploy it alongside the

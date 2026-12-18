@@ -907,3 +907,70 @@ test("format-only automatic consolidation retains source audit and rejects mater
     await assert.rejects(call(randomUUID(), audit), /invalid duplicate resolution audit/i);
   } finally { await db.close(); }
 });
+
+test("saved mappings are approved only after confirmation and honour exact-name precedence", async () => {
+  const db = await setup();
+  try {
+    await db.exec("reset role; set role plant_deployer");
+    for (const name of ["20261218_remove_asset_id_generation.sql", "20261219_plant_duplicate_selection.sql",
+      "20261220_plant_duplicate_refinement.sql", "20261221_plant_import_mappings.sql"]) {
+      await db.exec(await readFile(new URL(`../supabase/sql/plant-import/${name}`, import.meta.url), "utf8"));
+    }
+    await db.exec(`reset role; set role authenticated; set request.jwt.claim.sub = '${admin}';`);
+    const profile = (await db.query("select public.create_plant_import_mapping_profile('Contracting') as id")).rows[0].id;
+    const otherProfile = (await db.query("select public.create_plant_import_mapping_profile('Other business') as id")).rows[0].id;
+    const mapping = { kind: "regions", source: "North East", target: "North" };
+    const reconciliation = { regions: [{ source: "North East", affected_rows: 1, action: "link",
+      target_name: "North", new_name: null, suggested_name: "North", suggestion_reason: "Approved",
+      similar_matches: [], similar_matches_reviewed: false, applied: false }], suppliers: [], plant_types: [] };
+    const records = [row("MAPPING-TEST", { action: "create" })];
+    const submit = (ref, rows, plan, mappings, scope = profile) => db.query(
+      "select public.confirm_plant_import_with_mappings($1,$2::jsonb,$3::jsonb,$4::jsonb,$5::jsonb,$6::uuid) as result",
+      [ref, JSON.stringify(rows), JSON.stringify(plan), "[]", JSON.stringify(mappings), scope],
+    );
+    assert.equal((await db.query("select count(*)::int as n from public.plant_import_mappings")).rows[0].n, 0);
+    await assert.rejects(submit(randomUUID(), [row("", { action: "create" })], reconciliation, [mapping]), /invalid|preview/i);
+    assert.equal((await db.query("select count(*)::int as n from public.plant_import_mappings")).rows[0].n, 0);
+    const ref = randomUUID();
+    const result = (await submit(ref, records, reconciliation, [mapping])).rows[0].result;
+    assert.deepEqual((await submit(ref, records, reconciliation, [mapping])).rows[0].result, result);
+    await assert.rejects(submit(ref, records, reconciliation, [mapping], otherProfile), /different mappings/i);
+    assert.equal((await db.query("select count(*)::int as n from public.plant_import_mapping_events")).rows[0].n, 1);
+    await assert.rejects(submit(ref, records, reconciliation, []), /different mappings/i);
+    await db.query("insert into public.divisions(name) values ('South')");
+    const inheritedPlan = { ...reconciliation, regions: [{ ...reconciliation.regions[0], suggestion_reason: "Automatically linked: saved mapping." }] };
+    await assert.rejects(submit(randomUUID(), [row("MAPPING-OTHER", { action: "create" })], inheritedPlan, [], otherProfile), /saved mapping or catalogue changed/i);
+    assert.equal((await db.query("select count(*)::int as n from public.plant_assets where asset_code='MAPPING-OTHER'")).rows[0].n, 0);
+    await db.query("select public.manage_plant_import_mapping($1,'regions','North East','South')", [otherProfile]);
+    assert.equal((await db.query("select count(*)::int as n from public.plant_import_mappings where profile_id=$1", [profile])).rows[0].n, 1);
+    await db.query("select public.manage_plant_import_mapping($1,'regions','North East','South')", [profile]);
+    await assert.rejects(submit(randomUUID(), [row("MAPPING-ROLLBACK", { action: "create" })], reconciliation, [mapping]), /saved mapping changed/i);
+    assert.equal((await db.query("select count(*)::int as n from public.plant_assets where asset_code='MAPPING-ROLLBACK'")).rows[0].n, 0);
+    await db.query("select public.manage_plant_import_mapping($1,'regions','North East','North')", [profile]);
+    await assert.rejects(db.query("select public.manage_plant_import_mapping($1,'regions','X','Missing')", [profile]), /missing or ambiguous/i);
+    await db.exec(`set request.jwt.claim.sub = '${user}';`);
+    await assert.rejects(db.query("select public.manage_plant_import_mapping($1,'regions','North East','North')", [profile]), /not authorised/i);
+    await assert.rejects(db.query("select public.create_plant_import_mapping_profile('Not allowed')"), /not authorised/i);
+    assert.equal((await db.query("select count(*)::int as n from public.plant_import_mappings")).rows[0].n, 0);
+    await db.exec(`set request.jwt.claim.sub = '${admin}';`);
+    await db.query("insert into public.divisions(name) values ('North East')");
+    const savedPlan = { ...reconciliation, regions: [{ ...reconciliation.regions[0], suggestion_reason: "Automatically linked: saved mapping." }] };
+    await assert.rejects(submit(randomUUID(), [row("MAPPING-TEST-2", { action: "create" })], savedPlan, []), /saved mapping or catalogue changed/i);
+    await db.query("select public.manage_plant_import_mapping($1,'plant_types','TankerBowser','Roller')", [profile]);
+    const typePlan = { regions: [], suppliers: [], plant_types: [{
+      source: "TankerBowser", affected_rows: 1, action: "link", target_name: "Roller",
+      new_name: null, suggested_name: null, suggestion_reason: "Automatically linked: saved mapping.",
+      similar_matches: [], similar_matches_reviewed: false, applied: false,
+    }] };
+    await assert.rejects(submit(randomUUID(), [row("MAPPING-TYPE", { action: "create" })], typePlan, []), /saved mapping or catalogue changed/i);
+    await db.query("select public.manage_plant_import_mapping($1,'plant_types','TankerBowser',null)", [profile]);
+    assert.deepEqual((await submit(ref, records, reconciliation, [mapping])).rows[0].result, result);
+    await db.query("select public.manage_plant_import_mapping($1,'regions','North East',null)", [profile]);
+    await db.query("select public.manage_plant_import_mapping($1,'regions','North East',null)", [otherProfile]);
+    assert.equal((await db.query("select count(*)::int as n from public.plant_import_mappings")).rows[0].n, 0);
+    assert.equal((await db.query("select count(*)::int as n from public.plant_import_mapping_events")).rows[0].n, 8);
+    await db.exec("reset role; set role plant_deployer");
+    await db.exec(await readFile(new URL("../supabase/sql/plant-import/20261221_plant_import_mappings_rollback.sql", import.meta.url), "utf8"));
+    assert.equal((await db.query("select count(*)::int as n from public.plant_import_mapping_events")).rows[0].n, 8);
+  } finally { await db.close(); }
+});

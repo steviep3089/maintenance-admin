@@ -1,0 +1,86 @@
+import React, { useState } from "react";
+import { supabase } from "./supabaseClient";
+import { plantImportErrorMessage } from "./plantImportErrors";
+import { findSavedMapping, reconcileKey } from "./plantImportMappings";
+
+const labels = { regions: "Division", suppliers: "Supplier", plant_types: "Plant type" };
+
+export default function PlantImportMappings({ profile, mappings, options, onChanged, disabled }) {
+  const [kind, setKind] = useState("regions");
+  const [source, setSource] = useState("");
+  const [target, setTarget] = useState("");
+  const [candidates, setCandidates] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  async function save(category, incoming, destination) {
+    setBusy(true);
+    setMessage("");
+    try {
+      const { error } = await supabase.rpc("manage_plant_import_mapping", {
+        p_profile: profile, p_kind: category, p_source: incoming, p_target: destination,
+      });
+      if (error) throw error;
+      await onChanged();
+      setMessage(destination === null ? "Mapping removed." : "Mapping saved.");
+    } catch (error) {
+      setMessage(plantImportErrorMessage(error, "save the mapping"));
+    } finally { setBusy(false); }
+  }
+  async function loadHistory() {
+    setBusy(true);
+    setMessage("");
+    try {
+      const { data, error } = await supabase.from("plant_import_history")
+        .select("reconciliation").order("occurred_at", { ascending: false }).limit(100);
+      if (error) throw error;
+      const found = [];
+      for (const history of data) for (const category of Object.keys(labels)) {
+        for (const entry of history.reconciliation?.[category] || []) {
+          if (entry.action !== "link" || !entry.source || !entry.target_name ||
+            reconcileKey(category, entry.source) === reconcileKey(category, entry.target_name)) continue;
+          if (!found.some((item) => item.kind === category && item.source === entry.source && item.target === entry.target_name)) {
+            found.push({ kind: category, source: entry.source, target: entry.target_name });
+          }
+        }
+      }
+      setCandidates(found);
+    } catch (error) {
+      setMessage(plantImportErrorMessage(error, "load previous decisions"));
+    } finally { setBusy(false); }
+  }
+  return <details className="plant-issue-group"><summary>Manage import mappings ({mappings.length})</summary>
+    <p>Saved mappings apply only to the selected business-area profile. Existing exact catalogue names always take precedence.</p>
+    <div className="plant-import-inline-fields">
+      <label>Category<select value={kind} disabled={disabled || busy} onChange={(event) => { setKind(event.target.value); setTarget(""); }}>
+        {Object.entries(labels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+      </select></label>
+      <label>Incoming name<input value={source} maxLength={200} disabled={disabled || busy} onChange={(event) => setSource(event.target.value)} /></label>
+      <label>Existing name<select value={target} disabled={disabled || busy} onChange={(event) => setTarget(event.target.value)}>
+        <option value="">Select a name</option>{options[kind].filter((item) => item.is_active !== false).map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}
+      </select></label>
+    </div>
+    <button type="button" className="plant-btn plant-btn-primary" disabled={disabled || busy || !source.trim() || !target}
+      onClick={() => save(kind, source, target)}>Save mapping</button>
+    {mappings.length > 0 && <div className="plant-import-table-wrap"><table className="plant-import-table">
+      <thead><tr><th>Category</th><th>Incoming name</th><th>Existing name</th><th>Status</th><th /></tr></thead>
+      <tbody>{mappings.map((item) => <tr key={`${item.kind}:${item.source_key}`}>
+        <td>{labels[item.kind]}</td><td>{item.source_name}</td><td>{item.target_name}</td>
+        <td>{findSavedMapping(item.kind, item.source_name, options[item.kind], mappings).status === "valid" ? "Available" : "Requires review"}</td>
+        <td><button type="button" className="plant-btn plant-btn-link" disabled={disabled || busy}
+          onClick={() => { setKind(item.kind); setSource(item.source_name); setTarget(item.target_name); }}>Amend</button>{" "}
+          <button type="button" className="plant-btn plant-btn-link" disabled={disabled || busy}
+            onClick={() => save(item.kind, item.source_name, null)}>Remove</button></td>
+      </tr>)}</tbody>
+    </table></div>}
+    <details><summary>Review previous import decisions</summary>
+      <p>Previous decisions may belong to another business area. Review them carefully; they are not saved to this profile until an administrator approves them.</p>
+      <button type="button" className="plant-btn plant-btn-secondary" disabled={disabled || busy} onClick={loadHistory}>Load previous decisions</button>
+      {candidates && <ul>{candidates.map((item) => <li key={`${item.kind}:${item.source}:${item.target}`}>
+        {labels[item.kind]}: {item.source} → {item.target}{" "}
+        <button type="button" className="plant-btn plant-btn-link" disabled={disabled || busy}
+          onClick={() => { setKind(item.kind); setSource(item.source); setTarget(item.target); }}>Review and save</button>
+      </li>)}</ul>}
+    </details>
+    {message && <p role="status">{message}</p>}
+  </details>;
+}

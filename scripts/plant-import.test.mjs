@@ -175,6 +175,16 @@ test("plant type aliases normalize only formatting variants", () => {
   assert.notEqual(normalizePlantTypeName("Surveying_Equipment"), normalizePlantTypeName("Other Plant"));
 });
 
+test("plant type reconciliation groups names using the database catalogue key", async () => {
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet("Register");
+  sheet.addRow(["Asset ID", "Divisions", "Plant Type"]);
+  sheet.addRow(["ASSET-1", "North", "Tanker_Bowser"]);
+  sheet.addRow(["ASSET-2", "North", "TankerBowser"]);
+  const register = await readPlantRegister(asFile(await workbook.xlsx.writeBuffer()));
+  assert.deepEqual(mappedValueGroups(register, register.mapping, "plant_type"), [{ name: "Tanker_Bowser", count: 2 }]);
+});
+
 test("unclassified machine values do not require registration-versus-serial review", async () => {
   const workbook = new ExcelJS.Workbook();
   const sheet = workbook.addWorksheet("Register");
