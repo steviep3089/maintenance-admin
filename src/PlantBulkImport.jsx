@@ -449,7 +449,7 @@ function ImportReport({ history }) {
   return <div>
     <p>{history.occurred_at} — administrator {history.actor_id} — reference {history.reference}</p>
     <p>Reviewed: {summary.reviewed} | Created: {summary.created} | Updated: {summary.updated} | Additional divisions: {summary.divisions} |
-      Exact duplicates consolidated: {summary.duplicates} | Other consolidated: {summary.consolidated} | Excluded: {summary.excluded} | Disregarded fields: {summary.disregarded} | Retained fields: {summary.retained}</p>
+      Matching rows skipped / consolidated: {summary.duplicates} | Other consolidated: {summary.consolidated} | Excluded: {summary.excluded} | Disregarded fields: {summary.disregarded} | Retained fields: {summary.retained}</p>
     <button type="button" style={buttonStyle} onClick={downloadCsv}>Download CSV</button>{" "}
     <button type="button" style={buttonStyle} onClick={downloadExcel}>Download Excel</button>
     {errorMessage && <p role="status">{errorMessage}</p>}
@@ -1354,7 +1354,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
           <div className="plant-import-footer"><button type="button" className="plant-btn plant-btn-secondary" disabled={busy} onClick={() => setStage(4)}>Back to machinery</button>
             <button type="button" className="plant-btn plant-btn-primary" disabled={busy || (!pending && (unresolvedGroups.length > 0 || selected.some((row) => issueNumbers.has(row.row_number))))} onClick={confirmImport}>{pending ? "Retry same confirmation" : `Confirm review (${selected.length} selected)`}</button></div></>}
           {stage === 4 && <><h5 className="plant-import-issues-heading">Outstanding actions</h5>
-          <PlantDuplicateResolution groups={groups} resolutions={groupResolutions} disabled={locked} rawRows={rawRows}
+          <PlantDuplicateResolution groups={groups} resolutions={groupResolutions} disabled={locked} rawRows={rawRows} suppliers={suppliers} plantTypes={plantTypes}
             onApply={applyDuplicateDecision}
             onUndo={(group) => setDuplicateDecisions((previous) => ({ ...previous, [group.key]: { action: "defer" } }))} />
           <details className="plant-issue-group">

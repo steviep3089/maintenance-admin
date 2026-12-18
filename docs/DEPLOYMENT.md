@@ -219,6 +219,15 @@ but restores the earlier confirmation behavior that rejects duplicate Asset IDs
 even when one source row is excluded. Rollback does not undo imports. Do not
 deploy or run either SQL script without separate production authorisation.
 
+Formatting-tolerant automatic consolidation additionally requires
+`20261220_plant_duplicate_refinement.sql` after the duplicate-selection
+migration and before its portal release. It compares only approved formatting
+differences while retaining the original source values in history. Rehearse the
+adjacent rollback before release. Rollback retains historical reports but
+restores exact-only automatic validation, so first return to a compatible portal
+and resolve pending confirmations. Neither script is authorised for production
+until separately approved.
+
 The subsequent `20261218_remove_asset_id_generation.sql` removes the allocator
 RPC and its sequence without modifying existing records or historical reports.
 Rehearse it with the authorised deployment role and deploy it alongside the

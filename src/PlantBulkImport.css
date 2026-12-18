@@ -125,6 +125,8 @@
 .plant-duplicate-card { margin: 12px 0; }
 .plant-duplicate-card > label { display: block; margin: 12px 0; font-weight: 600; }
 .plant-duplicate-choice { display: block; margin: 6px 0; }
+.plant-duplicate-options { border: 1px solid #e5e7eb; border-radius: 6px; padding: 10px 12px; margin: 12px 0; }
+.plant-duplicate-options legend { color: #374151; font-weight: 600; }
 .plant-duplicate-difference { background: #fef3c7; color: #78350f; }
 .plant-duplicate-value { white-space: pre-wrap; overflow-wrap: anywhere; }
 .plant-machinery-row { border: 1px solid #e5e7eb; border-radius: 6px; padding: 12px; margin: 8px 0; font-size: 13px; }

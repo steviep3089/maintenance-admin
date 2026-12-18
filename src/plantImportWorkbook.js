@@ -397,7 +397,7 @@ export function makeReconciliationReport(results, preview, sourceRows, reconcili
     return [
       ["Import reference", first.batch_id, "Recorded at", first.recorded_at, "Administrator ID", first.actor_id],
       ["Rows reviewed", summary.reviewed, "Created", summary.created, "Updated", summary.updated],
-      ["Additional divisions", summary.divisions, "Exact duplicates consolidated", summary.duplicates, "Excluded", summary.excluded],
+      ["Additional divisions", summary.divisions, "Matching rows skipped / consolidated", summary.duplicates, "Excluded", summary.excluded],
       ["Other consolidated rows", summary.consolidated],
       ["Field decisions disregarded", summary.disregarded, "Field decisions retained", summary.retained],
       ...reconciliationRows(reconciliation),
@@ -462,7 +462,7 @@ export async function makeReconciliationWorkbook(history) {
   const summary = summarizeReconciliation(history.report);
   sheet.addRow(["Import reference", history.reference, "Recorded at", history.occurred_at, "Administrator ID", history.actor_id]);
   sheet.addRow(["Rows reviewed", String(summary.reviewed), "Created", String(summary.created), "Updated", String(summary.updated)]);
-  sheet.addRow(["Additional divisions", String(summary.divisions), "Exact duplicates consolidated", String(summary.duplicates), "Excluded", String(summary.excluded), "Other consolidated", String(summary.consolidated)]);
+  sheet.addRow(["Additional divisions", String(summary.divisions), "Matching rows skipped / consolidated", String(summary.duplicates), "Excluded", String(summary.excluded), "Other consolidated", String(summary.consolidated)]);
   sheet.addRow(["Field decisions disregarded", String(summary.disregarded), "Field decisions retained", String(summary.retained)]);
   reportRows(history.report).forEach((row) => sheet.addRow(row.map((value) => String(value ?? ""))));
   sheet.columns.forEach((column) => { column.width = 25; column.numFmt = "@"; });

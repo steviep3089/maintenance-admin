@@ -858,3 +858,52 @@ test("selected-only validation retains exclusions, idempotency and uniqueness", 
     await db.close();
   }
 });
+
+test("format-only automatic consolidation retains source audit and rejects material differences", async () => {
+  const db = await setup();
+  try {
+    await db.exec("reset role; set role plant_deployer");
+    for (const name of ["20261218_remove_asset_id_generation.sql", "20261219_plant_duplicate_selection.sql", "20261220_plant_duplicate_refinement.sql"]) {
+      await db.exec(await readFile(new URL(`../supabase/sql/plant-import/${name}`, import.meta.url), "utf8"));
+    }
+    await db.exec(`reset role; set role authenticated; set request.jwt.claim.sub = '${admin}';`);
+    const permissions = (await db.query(`select
+      has_function_privilege('authenticated','public.plant_import_duplicate_comparable(jsonb)','execute') as authenticated,
+      has_function_privilege('anon','public.plant_import_duplicate_comparable(jsonb)','execute') as anon,
+      has_function_privilege('service_role','public.plant_import_duplicate_comparable(jsonb)','execute') as service_role`)).rows[0];
+    assert.deepEqual(permissions, { authenticated: true, anon: false, service_role: false });
+    const records = [
+      row("FORMAT-01", { row_number: 2, description: "Model  410.", machine_identifier: "REG-01", action: "create" }),
+      row("format-01", { row_number: 3, description: "Model 410", machine_identifier: "REG-01", action: "exclude" }),
+    ];
+    const audit = records.map((item) => ({
+      row_number: item.row_number, source: {
+        ...row(item.asset_code, { row_number: item.row_number, description: item.description, machine_identifier: item.machine_identifier }),
+        original_asset_code: item.asset_code,
+        original_cells: { asset_code: ` ${item.asset_code} `, description: item.description, machine_identifier: "REG-01" },
+      },
+      group_rows: [2, 3], selected_rows: [2], existing: [], action: "keep", fields: {}, automatic: true,
+    }));
+    const call = (reference, entries) => db.query(
+      "select public.confirm_plant_import_with_duplicates($1::uuid, $2::jsonb, $3::jsonb, $4::jsonb) as result",
+      [reference, JSON.stringify(records), JSON.stringify({ regions: [], suppliers: [], plant_types: [] }), JSON.stringify(entries)],
+    );
+    for (const change of [
+      { description: "Model 411" }, { machine_identifier: "REG 01" }, { asset_code: "FORMAT-001" },
+    ]) {
+      await assert.rejects(call(randomUUID(), audit.map((item) => item.row_number === 3
+        ? { ...item, source: { ...item.source, ...change } } : item)), /invalid duplicate resolution audit/i);
+    }
+    const reference = randomUUID();
+    const report = (await call(reference, audit)).rows[0].result;
+    assert.deepEqual(report.map((item) => item.outcome), ["created", "exact_duplicate"]);
+    assert.deepEqual(report[1].reasons, ["Automatically consolidated matching source row"]);
+    assert.deepEqual(report.map((item) => item.duplicate_resolution), audit);
+    assert.deepEqual((await call(reference, audit)).rows[0].result, report);
+    await db.exec("reset role; set role plant_deployer");
+    await db.exec(await readFile(new URL("../supabase/sql/plant-import/20261220_plant_duplicate_refinement_rollback.sql", import.meta.url), "utf8"));
+    await db.exec(`reset role; set role authenticated; set request.jwt.claim.sub = '${admin}';`);
+    assert.deepEqual((await db.query("select report from public.plant_import_history where reference=$1", [reference])).rows[0].report, report);
+    await assert.rejects(call(randomUUID(), audit), /invalid duplicate resolution audit/i);
+  } finally { await db.close(); }
+});

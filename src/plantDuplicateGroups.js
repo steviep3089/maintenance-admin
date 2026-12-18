@@ -4,6 +4,16 @@ const identifierFields = ["machine_identifier", "machine_reg", "serial_number"];
 const comparedFields = ["asset_code", "description", ...identifierFields, "supplier", "plant_type", "divisions"];
 const idKey = (value) => String(value || "").trim().toLowerCase();
 const identifierKey = (value) => idKey(value).replace(/\s+/g, "");
+const trimSpaces = (value) => String(value ?? "").replace(/^[ \t\r\n\f\v]+|[ \t\r\n\f\v]+$/g, "");
+function comparableValue(field, value) {
+  const text = trimSpaces(value);
+  if (field === "asset_code") return text.toLowerCase();
+  if (field === "description") {
+    const collapsed = text.replace(/ {2,}/g, " ");
+    return collapsed.length > 1 ? trimSpaces(collapsed.replace(/\.$/, "")) : collapsed;
+  }
+  return text;
+}
 
 function databaseRow(asset) {
   return {
@@ -90,8 +100,8 @@ export function duplicateGroups(rows, preview, assets = [], rawRows = new Map())
     const noErrors = spreadsheet.every(({ row }) => !row.input_errors?.length && !!row.asset_code &&
       comparedFields.every((field) => Object.prototype.hasOwnProperty.call(rawRows.get(row.row_number) || {}, field)));
     const sameFields = (fields) => fields.every((field) =>
-      new Set(spreadsheet.map(({ row }) => comparable(row, field, rawRows))).size === 1 &&
-      new Set(spreadsheet.map(({ row }) => String(row[field] || ""))).size === 1);
+      new Set(spreadsheet.map(({ row }) => comparableValue(field, comparable(row, field, rawRows)))).size === 1 &&
+      new Set(spreadsheet.map(({ row }) => comparableValue(field, row[field]))).size === 1);
     const identical = spreadsheet.length > 1 && distinctAssetIds.size === 1 && noErrors && sameFields(comparedFields);
     const divisionsOnly = spreadsheet.length > 1 && distinctAssetIds.size === 1 && noErrors &&
       sameFields(comparedFields.filter((field) => field !== "divisions")) && !sameFields(["divisions"]);
@@ -102,6 +112,10 @@ export function duplicateGroups(rows, preview, assets = [], rawRows = new Map())
       existing,
       identical,
       divisionsOnly,
+      suppliersOnly: spreadsheet.length > 1 && distinctAssetIds.size === 1 && noErrors &&
+        sameFields(comparedFields.filter((field) => field !== "supplier")) && !sameFields(["supplier"]),
+      materialConflict: ["description", "plant_type"].some((field) =>
+        new Set(members.map(({ row }) => comparableValue(field, row[field]))).size > 1),
       differentAssetIds: distinctAssetIds.size > 1,
       hasWarning: !!hasWarning,
     }];
