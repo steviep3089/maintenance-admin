@@ -6,7 +6,7 @@ import { confirmationErrorMessage, PlantImportValidationError, plantImportErrorM
 import { assetIdSuggestions, hasDistinctIdentifiers, primaryIdentifier, uniqueExistingIdentifierMatch } from "./plantIdentifiers";
 import { canAutomaticallyConsolidate, duplicateGroups, resolveDuplicateGroup } from "./plantDuplicateGroups";
 import PlantDuplicateResolution from "./PlantDuplicateResolution";
-import { findSavedMapping, reconcileKey } from "./plantImportMappings";
+import { contractingProfile, findSavedMapping, reconcileKey } from "./plantImportMappings";
 import PlantImportMappings from "./PlantImportMappings.jsx";
 import "./PlantBulkImport.css";
 
@@ -600,24 +600,21 @@ function ColumnMappingEditor({ file, register, mapping, sheetReviewed, disabled,
 
 export default function PlantBulkImport({ onImported, withAuthRetry, divisions, suppliers, plantTypes, assets = [] }) {
   const [savedMappings, setSavedMappings] = useState([]);
-  const [profiles, setProfiles] = useState([]);
   const [profile, setProfile] = useState("");
-  const [newProfile, setNewProfile] = useState("");
-  const [profileBusy, setProfileBusy] = useState(false);
   const [mappingError, setMappingError] = useState("");
   const [mappingLoading, setMappingLoading] = useState(true);
   const loadMappings = useCallback(async () => {
     setMappingLoading(true);
     try {
-      const [mappingsResult, profilesResult] = await Promise.all([
-        supabase.from("plant_import_mappings").select("profile_id,kind,source_key,source_name,target_name"),
-        supabase.from("plant_import_mapping_profiles").select("id,name").order("name"),
-      ]);
-      if (mappingsResult.error) throw mappingsResult.error;
+      const profilesResult = await supabase.from("plant_import_mapping_profiles").select("id,name").order("name");
       if (profilesResult.error) throw profilesResult.error;
-      if (!Array.isArray(mappingsResult.data) || !Array.isArray(profilesResult.data)) throw new Error("Invalid saved mappings response");
+      const profileId = await contractingProfile(supabase, profilesResult.data);
+      const mappingsResult = await supabase.from("plant_import_mappings")
+        .select("profile_id,kind,source_key,source_name,target_name").eq("profile_id", profileId);
+      if (mappingsResult.error) throw mappingsResult.error;
+      if (!Array.isArray(mappingsResult.data)) throw new Error("Invalid saved mappings response");
       setSavedMappings(mappingsResult.data);
-      setProfiles(profilesResult.data);
+      setProfile(profileId);
       setMappingError("");
     } catch (error) {
       setMappingError(plantImportErrorMessage(error, "load saved import mappings"));
@@ -625,21 +622,6 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
     } finally { setMappingLoading(false); }
   }, []);
   useEffect(() => { loadMappings().catch(() => {}); }, [loadMappings]);
-  const profileMappings = savedMappings.filter((item) => item.profile_id === profile);
-  async function createProfile() {
-    setProfileBusy(true);
-    setMappingError("");
-    try {
-      const { data, error } = await supabase.rpc("create_plant_import_mapping_profile", { p_name: newProfile });
-      if (error) throw error;
-      if (typeof data !== "string") throw new Error("Invalid profile response");
-      await loadMappings();
-      setProfile(data);
-      setNewProfile("");
-    } catch (error) {
-      setMappingError(plantImportErrorMessage(error, "create the business-area profile"));
-    } finally { setProfileBusy(false); }
-  }
   const [file, setFile] = useState(null);
   const [register, setRegister] = useState(null);
   const [mapping, setMapping] = useState({});
@@ -894,7 +876,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
     setSheetReviewed(selectedSheetReviewed);
     setReviewSummary({ rows: parsed });
     if (changed) {
-      setEntityPlan(createEntityPlan(selectedRegister, selectedMapping, { divisions, suppliers, plantTypes }, profileMappings));
+      setEntityPlan(createEntityPlan(selectedRegister, selectedMapping, { divisions, suppliers, plantTypes }, savedMappings));
       setAuditReconciliation({ regions: [], suppliers: [], plant_types: [] });
       setRows([]);
       setPreview(null);
@@ -1354,20 +1336,8 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
             <span>{index + 1}</span><strong>{label}</strong>
           </div>)}
       </nav>
-      {stage === 1 && <div className="plant-import-help">
-        <label>Business-area profile <select value={profile} disabled={locked || !!register || mappingLoading || profileBusy || !!mappingError}
-          onChange={(event) => setProfile(event.target.value)}>
-          <option value="">Select a business-area profile</option>
-          {profiles.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-        </select></label>
-        <p>Choose the area this entire workbook belongs to. Split mixed-area workbooks before importing. Mappings are never shared between profiles.</p>
-        <label>New business-area profile <input value={newProfile} maxLength={200} disabled={locked || !!register || mappingLoading || profileBusy}
-          onChange={(event) => setNewProfile(event.target.value)} /></label>{" "}
-        <button type="button" className="plant-btn plant-btn-secondary" disabled={locked || !!register || mappingLoading || profileBusy || !newProfile.trim()}
-          onClick={createProfile}>Create profile</button>
-      </div>}
-      {stage === 1 && profile && <PlantImportMappings key={profile} profile={profile} mappings={profileMappings} options={{ regions: divisions, suppliers, plant_types: plantTypes }}
-        onChanged={loadMappings} disabled={locked || !!register || mappingLoading || profileBusy || !!mappingError} />}
+      {stage === 1 && profile && <PlantImportMappings key={profile} profile={profile} mappings={savedMappings} options={{ regions: divisions, suppliers, plant_types: plantTypes }}
+        onChanged={loadMappings} disabled={locked || !!register || mappingLoading || !!mappingError} />}
       {mappingError && <p role="alert">{mappingError} <button type="button" className="plant-btn plant-btn-link"
         disabled={mappingLoading} onClick={() => loadMappings().catch(() => {})}>Retry</button></p>}
       {stage === 1 && <div className="plant-import-upload">
@@ -1385,9 +1355,9 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
           }} />
         </label>
         <div className="plant-import-footer"><span>.xlsx only · Up to 500 records</span>
-          <button type="button" className="plant-btn plant-btn-primary" onClick={previewImport} disabled={locked || !file || !profile || mappingLoading || profileBusy || !!mappingError}>Proceed to upload</button></div>
+          <button type="button" className="plant-btn plant-btn-primary" onClick={previewImport} disabled={locked || !file || !profile || mappingLoading || !!mappingError}>Proceed to upload</button></div>
       </div>}
-      {stage !== 1 && <div className="plant-import-filebar"><span>{file?.name}{profile && ` · Business area: ${profiles.find((item) => item.id === profile)?.name || "Selected profile"}`}</span>
+      {stage !== 1 && <div className="plant-import-filebar"><span>{file?.name}</span>
         <button type="button" className="plant-btn plant-btn-link" onClick={() => {
           if (pending && !window.confirm("The previous confirmation may have completed. Check import history before abandoning its retry. Continue?")) return;
           try { sessionStorage.removeItem(pendingKey); reset(); setPending(null); setMessage(""); }

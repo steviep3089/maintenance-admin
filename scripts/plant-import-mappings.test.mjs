@@ -1,6 +1,29 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { findSavedMapping, reconcileKey } from "../src/plantImportMappings.js";
+import { contractingProfile, findSavedMapping, reconcileKey } from "../src/plantImportMappings.js";
+
+test("Contracting profile is reused or created through the authorised RPC", async () => {
+  const calls = [];
+  const client = { rpc: async (name, args) => { calls.push({ name, args }); return { data: "created-id", error: null }; } };
+  assert.equal(await contractingProfile(client, [{ id: "existing-id", name: "CONTRACTING" }]), "existing-id");
+  assert.equal(calls.length, 0);
+  assert.equal(await contractingProfile(client, []), "created-id");
+  assert.deepEqual(calls, [{ name: "create_plant_import_mapping_profile", args: { p_name: "Contracting" } }]);
+});
+
+test("concurrent Contracting profile creation is resolved by reading the existing profile", async () => {
+  const conflict = { code: "23505" };
+  const client = {
+    rpc: async () => ({ error: conflict }),
+    from: () => ({ select: () => ({ order: async () => ({ data: [{ id: "concurrent-id", name: "Contracting" }], error: null }) }) }),
+  };
+  assert.equal(await contractingProfile(client, []), "concurrent-id");
+  client.from = () => ({ select: () => ({ order: async () => ({ data: [], error: null }) }) });
+  await assert.rejects(contractingProfile(client, []), (error) => error === conflict);
+  client.rpc = async () => ({ error: { code: "42501" } });
+  await assert.rejects(contractingProfile(client, []), (error) => error.code === "42501");
+  await assert.rejects(contractingProfile(client, [{ id: "one", name: "Contracting" }, { id: "two", name: "contracting" }]), /Invalid Contracting/);
+});
 
 test("saved mappings require exactly one active, unambiguous catalogue target", () => {
   const saved = [{ kind: "regions", source_key: "north east", target_name: "North" }];

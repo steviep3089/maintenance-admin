@@ -1,5 +1,28 @@
 import { normalizePlantTypeName } from "./plantImportWorkbook.js";
 
+export async function contractingProfile(client, profiles) {
+  const find = (items) => {
+    if (!Array.isArray(items)) throw new Error("Invalid import profiles response");
+    const matches = items.filter((item) => String(item.name || "").trim().toLowerCase() === "contracting");
+    if (matches.length > 1 || (matches.length === 1 && (typeof matches[0].id !== "string" || !matches[0].id))) {
+      throw new Error("Invalid Contracting import profile");
+    }
+    return matches[0]?.id;
+  };
+  const existing = find(profiles);
+  if (existing) return existing;
+  const { data, error } = await client.rpc("create_plant_import_mapping_profile", { p_name: "Contracting" });
+  if (error?.code === "23505") {
+    const refreshed = await client.from("plant_import_mapping_profiles").select("id,name").order("name");
+    if (refreshed.error) throw refreshed.error;
+    const concurrent = find(refreshed.data);
+    if (concurrent) return concurrent;
+  }
+  if (error) throw error;
+  if (typeof data !== "string" || !data) throw new Error("Invalid import profile response");
+  return data;
+}
+
 export function reconcileKey(kind, value) {
   if (kind === "plant_types") return normalizePlantTypeName(value).replace(/\s+/g, "");
   return String(value || "").trim().replace(/\s+/g, " ").toLowerCase();

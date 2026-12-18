@@ -49,7 +49,7 @@ export default function PlantImportMappings({ profile, mappings, options, onChan
     } finally { setBusy(false); }
   }
   return <details className="plant-issue-group"><summary>Manage import mappings ({mappings.length})</summary>
-    <p>Saved mappings apply only to the selected business-area profile. Existing exact catalogue names always take precedence.</p>
+    <p>Saved mappings apply to future imports. Existing exact catalogue names always take precedence.</p>
     <div className="plant-import-inline-fields">
       <label>Category<select value={kind} disabled={disabled || busy} onChange={(event) => { setKind(event.target.value); setTarget(""); }}>
         {Object.entries(labels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
@@ -73,7 +73,7 @@ export default function PlantImportMappings({ profile, mappings, options, onChan
       </tr>)}</tbody>
     </table></div>}
     <details><summary>Review previous import decisions</summary>
-      <p>Previous decisions may belong to another business area. Review them carefully; they are not saved to this profile until an administrator approves them.</p>
+      <p>Previous decisions are not saved mappings until an administrator approves them.</p>
       <button type="button" className="plant-btn plant-btn-secondary" disabled={disabled || busy} onClick={loadHistory}>Load previous decisions</button>
       {candidates && <ul>{candidates.map((item) => <li key={`${item.kind}:${item.source}:${item.target}`}>
         {labels[item.kind]}: {item.source} → {item.target}{" "}

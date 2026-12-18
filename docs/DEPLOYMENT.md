@@ -128,6 +128,9 @@ separately reviewed Contracts integration must extend its signed lookup and
 client search to include `machine_identifier`. Checksheet fields that require a
 known registration or serial number should display N/A when unavailable, not
 copy an unclassified identifier into either field or store N/A as a value.
+Future Contracts integration must filter machinery by the user's assigned
+regions, include machinery assigned to multiple regions, and return each
+machine only once. This filtering has not yet been implemented in Contracts.
 No Contracts or mobile deployment is part of this change.
 
 The machinery review lists automatic numeric conversions for optional checking.
@@ -235,12 +238,11 @@ confirmed import; previews never write mappings. Only administrators can read
 or manage mappings, and management changes are recorded separately. Existing
 exact catalogue names take precedence. Saved targets that are missing or
 ambiguous must be reviewed. The current catalogues have no active-status flag.
-Administrators select a named business-area profile for each entire workbook;
-saved mappings and their audit events are scoped to that profile. Mixed-area
-workbooks must be split by business area before import. Previous
-reconciliation history does not identify a profile, so it can only be reviewed
-and individually approved for the selected profile in Manage import mappings;
-it is not automatically converted into saved mappings.
+The portal automatically uses the existing Contracting profile, creating it
+through the existing administrator-only RPC if necessary. Saved mappings and
+their audit events remain scoped to that profile. Previous reconciliation
+decisions can be individually approved in Manage import mappings; they are
+not automatically converted into saved mappings.
 Rehearse the migration and adjacent rollback before a separately authorised
 release. Rollback requires the previous portal first and retains mapping data,
 events and history. Reapplying after rollback requires a reviewed forward
