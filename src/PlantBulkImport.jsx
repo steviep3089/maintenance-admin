@@ -403,42 +403,66 @@ function MissingAssetId({ row, source, disabled, onSave, onExclude }) {
   </div>;
 }
 
-export function PlantAuditHistory({ assetId, withAuthRetry }) {
+const ukDate = (value) => {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "Date unavailable" : new Intl.DateTimeFormat("en-GB", {
+    dateStyle: "medium", timeStyle: "short", timeZone: "Europe/London",
+  }).format(date);
+};
+
+function actorName(actorId, currentUser) {
+  const name = currentUser?.user_metadata?.full_name || currentUser?.user_metadata?.name;
+  return actorId && actorId === currentUser?.id && typeof name === "string" && name.trim() ? name.trim() : actorId ? "Administrator" : "System";
+}
+
+export function PlantAuditHistory({ assetId, withAuthRetry, divisions = [], currentUser }) {
   const [history, setHistory] = useState(null);
   const [busy, setBusy] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
 
-  async function load() {
+  const load = useCallback(async (offset = 0) => {
     setBusy(true);
     setErrorMessage("");
     try {
       const { data, error } = await withAuthRetry(() => supabase.from("plant_change_audit")
         .select("occurred_at, actor_id, source_table, operation, context, before_data, after_data")
-        .eq("asset_id", assetId).order("occurred_at", { ascending: false }).limit(50));
+        .eq("asset_id", assetId).order("occurred_at", { ascending: false }).range(offset, offset + 49));
       if (error) throw error;
       if (!Array.isArray(data)) throw new Error("Invalid audit history response.");
-      setHistory(data);
+      setHistory((previous) => offset ? [...previous, ...data] : data);
     } catch (error) {
       setErrorMessage(plantImportErrorMessage(error, "load the change history"));
     } finally { setBusy(false); }
-  }
+  }, [assetId, withAuthRetry]);
 
+  useEffect(() => { load(); }, [load]);
+  const names = new Map(divisions.map((division) => [division.id, division.name]));
+  const fields = { asset_code: "Asset ID", display_name: "Plant description", machine_identifier: "Machine Reg / Serial Number",
+    serial_number: "Serial number", machine_reg: "Machine registration", supplier: "Supplier", plant_type: "Plant type",
+    division_id: "Primary region", is_active: "Status" };
+  const value = (field, input) => field === "division_id" ? names.get(input) || (input ? "Region unavailable" : "Not set")
+    : field === "is_active" && input != null ? (input ? "Active" : "Inactive") : input == null || input === "" ? "Not set" : String(input);
   return <div>
-    <button type="button" style={buttonStyle} disabled={busy} onClick={load}>View change history</button>
     {errorMessage && <p role="status">{errorMessage}</p>}
+    {!history && !errorMessage && <p>Loading change history…</p>}
     {history && <div>
-      <p>Showing up to 50 most recent recorded changes, newest first. Historical changes before audit was enabled are not included.</p>
+      <p className="pm-muted">Newest changes first. Changes before auditing was enabled are not included.</p>
       {history.length === 0 ? <p>No recorded changes.</p> : history.map((event, index) =>
-        <details key={`${event.occurred_at}-${index}`}>
-          <summary>{event.occurred_at} — {event.source_table} {event.operation} — actor {event.actor_id || "system"}</summary>
-          <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{JSON.stringify({ context: event.context, before: event.before_data, after: event.after_data }, null, 2)}</pre>
-        </details>
+        <article className="pm-history-event" key={`${event.occurred_at}-${index}`}>
+          <h4>{event.source_table === "plant_asset_divisions" ? "Regional assignment changed"
+            : event.operation === "INSERT" ? "Machinery added" : event.operation === "DELETE" ? "Machinery deleted" : "Machinery updated"}</h4>
+          <p>{ukDate(event.occurred_at)} · {actorName(event.actor_id, currentUser)}</p>
+          {event.source_table === "plant_asset_divisions" ? <p>{event.operation === "DELETE" ? "Removed" : "Added"}: {names.get((event.after_data || event.before_data)?.division_id) || "Region unavailable"}</p>
+            : <ul>{Object.entries(fields).filter(([field]) => event.before_data?.[field] !== event.after_data?.[field])
+              .map(([field, label]) => <li key={field}><strong>{label}:</strong> {value(field, event.before_data?.[field])} → {value(field, event.after_data?.[field])}</li>)}</ul>}
+        </article>
       )}
+      {history.length > 0 && history.length % 50 === 0 && <button type="button" className="pm-button" disabled={busy} onClick={() => load(history.length)}>Load more</button>}
     </div>}
   </div>;
 }
 
-function ImportReport({ history }) {
+function ImportReport({ history, currentUser }) {
   const [errorMessage, setErrorMessage] = useState("");
   const summary = summarizeReconciliation(history.report);
   async function downloadExcel() {
@@ -456,7 +480,7 @@ function ImportReport({ history }) {
     } catch (error) { setErrorMessage(plantImportErrorMessage(error, "create the CSV report")); }
   }
   return <div>
-    <p>{history.occurred_at} — administrator {history.actor_id} — reference {history.reference}</p>
+    <p>{ukDate(history.occurred_at)} — {actorName(history.actor_id, currentUser)}</p>
     <p>Reviewed: {summary.reviewed} | Created: {summary.created} | Updated: {summary.updated} | Additional divisions: {summary.divisions} |
       Matching rows skipped / consolidated: {summary.duplicates} | Other consolidated: {summary.consolidated} | Excluded: {summary.excluded} | Disregarded fields: {summary.disregarded} | Retained fields: {summary.retained}</p>
     <button type="button" style={buttonStyle} onClick={downloadCsv}>Download CSV</button>{" "}
@@ -478,54 +502,81 @@ function ImportReport({ history }) {
     </details>}
     <details><summary>View reconciliation report</summary>
       <div style={{ overflowX: "auto" }}><table>
-        <thead><tr>{["Excel row", "Uploaded ID", "Matched ID", "Generated", "Outcome", "Uploaded", "Previous", "Replacement", "Decisions", "Reasons", "Duplicate resolution"]
+        <thead><tr>{["Excel row", "Uploaded Asset ID", "Matched Asset ID", "Outcome", "Reasons"]
           .map((heading) => <th key={heading}>{heading}</th>)}</tr></thead>
         <tbody>{history.report.map((row) => <tr key={row.row_number}>
-          <td>{row.row_number}</td><td>{row.uploaded_asset_code}</td><td>{row.asset_code}</td><td>{row.asset_id_generated ? "Yes" : "No"}</td><td>{row.outcome}</td>
-          <td><pre>{JSON.stringify(row.uploaded, null, 2)}</pre></td>
-          <td><pre>{JSON.stringify(row.before, null, 2)}</pre></td>
-          <td><pre>{JSON.stringify(row.after, null, 2)}</pre></td>
-          <td><pre>{JSON.stringify(row.decisions, null, 2)}</pre></td><td>{(row.reasons || []).join("; ")}</td>
-          <td><pre>{row.duplicate_resolution ? JSON.stringify(row.duplicate_resolution, null, 2) : ""}</pre></td>
+          <td>{row.row_number}</td><td>{row.uploaded_asset_code || "—"}</td><td>{row.asset_code || "—"}</td>
+          <td>{({ exact_duplicate: "Consolidated", consolidated: "Consolidated", reconciled: "Updated", created: "Created", unchanged: "Unchanged", excluded: "Excluded" })[row.outcome] || "Reviewed"}</td>
+          <td>{(row.reasons || []).join("; ") || "—"}</td>
         </tr>)}</tbody>
       </table></div>
     </details>
   </div>;
 }
 
-function PlantImportHistory({ withAuthRetry }) {
+function PlantImportHistory({ withAuthRetry, currentUser }) {
   const [items, setItems] = useState(null);
   const [offset, setOffset] = useState(0);
   const [busy, setBusy] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
-  async function load(nextOffset) {
+  const [search, setSearch] = useState("");
+  const [selected, setSelected] = useState(null);
+  const load = useCallback(async () => {
     setBusy(true);
     setErrorMessage("");
     try {
-      const { data, error } = await withAuthRetry(() => supabase.from("plant_import_history")
-        .select("reference, occurred_at, actor_id, report, reconciliation").order("occurred_at", { ascending: false })
-        .order("reference", { ascending: false }).range(nextOffset, nextOffset + 19));
-      if (error) throw error;
-      if (!Array.isArray(data) || data.some((entry) => !Array.isArray(entry.report) ||
-        (entry.reconciliation != null && typeof entry.reconciliation !== "object"))) throw new Error("Invalid import history response.");
-      setItems(data);
-      setOffset(nextOffset);
+      const entries = [];
+      let nextOffset = 0;
+      while (true) {
+        const { data, error } = await withAuthRetry(() => supabase.from("plant_import_history")
+          .select("reference, occurred_at, actor_id, report, reconciliation").order("occurred_at", { ascending: false })
+          .order("reference", { ascending: false }).range(nextOffset, nextOffset + 49));
+        if (error) throw error;
+        if (!Array.isArray(data) || data.some((entry) => !Array.isArray(entry.report) ||
+          (entry.reconciliation != null && typeof entry.reconciliation !== "object"))) throw new Error("Invalid import history response.");
+        entries.push(...data);
+        if (data.length < 50) break;
+        nextOffset += data.length;
+      }
+      setItems([...new Map(entries.map((entry) => [entry.reference, entry])).values()]);
+      setOffset(0);
     } catch (error) { setErrorMessage(plantImportErrorMessage(error, "load import history")); }
     finally { setBusy(false); }
+  }, [withAuthRetry]);
+  useEffect(() => { load(); }, [load]);
+  const visible = (items || []).filter((entry) => `${ukDate(entry.occurred_at)} ${actorName(entry.actor_id, currentUser)} ${JSON.stringify(summarizeReconciliation(entry.report))}`
+    .toLowerCase().includes(search.trim().toLowerCase()));
+  async function download(entry, format) {
+    setErrorMessage("");
+    try {
+      if (format === "excel") downloadBlob(await makeReconciliationWorkbook(entry), `plant-reconciliation-${entry.reference}.xlsx`,
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+      else downloadBlob(makeReconciliationReport(entry.report, null, null, entry.reconciliation), `plant-reconciliation-${entry.reference}.csv`, "text/csv;charset=utf-8");
+    } catch (error) { setErrorMessage(plantImportErrorMessage(error, "download the report")); }
   }
   return <section aria-label="Plant import history">
-    <h4>Import history</h4>
-    <button type="button" style={buttonStyle} disabled={busy} onClick={() => load(0)}>Load import history</button>
+    <h3>Import history</h3>
+    <p>Review and download previous import reports.</p>
+    <label>Search history <input type="search" value={search} onChange={(event) => { setSearch(event.target.value); setOffset(0); }} placeholder="Search date or summary" /></label>
     {errorMessage && <p role="status">{errorMessage}</p>}
     {items && <div>
-      {items.length === 0 && <p>No import history on this page.</p>}
-      {items.map((entry) => <details key={entry.reference}>
-        <summary>{entry.occurred_at} — {entry.reference} — administrator {entry.actor_id}</summary>
-        <ImportReport history={entry} />
-      </details>)}
-      <button type="button" style={buttonStyle} disabled={busy || offset === 0} onClick={() => load(Math.max(0, offset - 20))}>Previous</button>{" "}
-      <button type="button" style={buttonStyle} disabled={busy || items.length < 20} onClick={() => load(offset + 20)}>Next</button>
+      {visible.length === 0 && <p>No matching import history.</p>}
+      <div className="plant-import-table-wrap"><table className="plant-import-table"><thead><tr>{["Date and time", "Administrator", "Reviewed", "Created", "Updated", "Unchanged", "Consolidated", "Excluded", "Report"].map((heading) => <th key={heading}>{heading}</th>)}</tr></thead>
+        <tbody>{visible.slice(offset, offset + 20).map((entry) => {
+          const counts = summarizeReconciliation(entry.report);
+          const unchanged = entry.report.filter((row) => row.outcome === "unchanged").length;
+          return <tr key={entry.reference}><td data-label="Date and time">{ukDate(entry.occurred_at)}</td><td data-label="Administrator">{actorName(entry.actor_id, currentUser)}</td>
+            <td data-label="Reviewed">{counts.reviewed}</td><td data-label="Created">{counts.created}</td>
+            <td data-label="Updated">{counts.updated}</td><td data-label="Unchanged">{unchanged}</td><td data-label="Consolidated">{counts.duplicates + counts.consolidated}</td><td data-label="Excluded">{counts.excluded}</td>
+            <td data-label="Report"><button type="button" className="plant-btn plant-btn-link" onClick={() => setSelected(selected?.reference === entry.reference ? null : entry)}>View report</button>
+              <button type="button" className="plant-btn plant-btn-link" onClick={() => download(entry, "excel")}>Excel</button>
+              <button type="button" className="plant-btn plant-btn-link" onClick={() => download(entry, "csv")}>CSV</button></td></tr>;
+        })}</tbody></table></div>
+      {selected && <div className="pm-history-event"><h4>Selected import report</h4><ImportReport history={selected} currentUser={currentUser} /></div>}
+      <div className="pm-pagination"><button type="button" className="pm-button pm-small" disabled={busy || offset === 0} onClick={() => setOffset(Math.max(0, offset - 20))}>Previous</button>
+        <span>Page {Math.floor(offset / 20) + 1} of {Math.max(1, Math.ceil(visible.length / 20))}</span><button type="button" className="pm-button pm-small" disabled={busy || offset + 20 >= visible.length} onClick={() => setOffset(offset + 20)}>Next</button></div>
     </div>}
+    {!items && !errorMessage && <p>Loading import history…</p>}
   </section>;
 }
 
@@ -598,7 +649,8 @@ function ColumnMappingEditor({ file, register, mapping, sheetReviewed, disabled,
   </section>;
 }
 
-export default function PlantBulkImport({ onImported, withAuthRetry, divisions, suppliers, plantTypes, assets = [] }) {
+export default function PlantBulkImport({ onImported, withAuthRetry, divisions, suppliers, plantTypes, assets = [], mode = "import", currentUser,
+  mappingRevision = 0, onMappingsChanged }) {
   const [savedMappings, setSavedMappings] = useState([]);
   const [profile, setProfile] = useState("");
   const [mappingError, setMappingError] = useState("");
@@ -621,9 +673,16 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
       throw error;
     } finally { setMappingLoading(false); }
   }, []);
-  useEffect(() => { loadMappings().catch(() => {}); }, [loadMappings]);
+  useEffect(() => { if (mode !== "history") loadMappings().catch(() => {}); }, [loadMappings, mode]);
   const [file, setFile] = useState(null);
   const [register, setRegister] = useState(null);
+  const loadedMappingRevision = useRef(mappingRevision);
+  useEffect(() => {
+    if (mode === "import" && !register && loadedMappingRevision.current !== mappingRevision) {
+      loadedMappingRevision.current = mappingRevision;
+      loadMappings().catch(() => {});
+    }
+  }, [mode, register, mappingRevision, loadMappings]);
   const [mapping, setMapping] = useState({});
   const [sheetReviewed, setSheetReviewed] = useState(false);
   const [stage, setStage] = useState(1);
@@ -1325,6 +1384,14 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
   }
   const locked = busy || !!pending;
   const displayStage = stage <= 1 ? 1 : stage <= 3 ? 2 : stage - 1;
+  if (mode === "history") return <PlantImportHistory withAuthRetry={withAuthRetry} currentUser={currentUser} />;
+  if (mode === "mappings") return <div className="plant-import">
+    {profile && <PlantImportMappings standalone profile={profile} mappings={savedMappings} options={{ regions: divisions, suppliers, plant_types: plantTypes }}
+      onChanged={async () => { await loadMappings(); onMappingsChanged?.(); }} disabled={mappingLoading || !!mappingError} />}
+    {mappingLoading && <p>Loading saved mappings…</p>}
+    {mappingError && <p role="alert">{mappingError} <button type="button" className="plant-btn plant-btn-link"
+      disabled={mappingLoading} onClick={() => loadMappings().catch(() => {})}>Retry</button></p>}
+  </div>;
   return (
     <section aria-labelledby="plant-import-heading" className="plant-import">
       <div className="plant-import-header"><div><p className="plant-import-eyebrow">PLANT MANAGEMENT</p>
@@ -1339,8 +1406,6 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
             <span>{index + 1}</span><strong>{label}</strong>
           </div>)}
       </nav>
-      {stage === 1 && profile && <PlantImportMappings key={profile} profile={profile} mappings={savedMappings} options={{ regions: divisions, suppliers, plant_types: plantTypes }}
-        onChanged={loadMappings} disabled={locked || !!register || mappingLoading || !!mappingError} />}
       {mappingError && <p role="alert">{mappingError} <button type="button" className="plant-btn plant-btn-link"
         disabled={mappingLoading} onClick={() => loadMappings().catch(() => {})}>Retry</button></p>}
       {stage === 1 && <div className="plant-import-upload">
@@ -1369,7 +1434,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
       {pending && !preview && <p role="status">{pending.error || `An interrupted confirmation is ready to retry with reference ${pending.reference}.`}</p>}
       {pending && !preview && !pending.error && <button type="button" style={buttonStyle} disabled={busy} onClick={confirmImport}>Retry same confirmation</button>}
       {message && <p role="status">{message}</p>}
-      {report && <ImportReport history={report} />}
+      {report && <ImportReport history={report} currentUser={currentUser} />}
       {register && stage === 2 && <><p className="plant-import-eyebrow">STEP 2 OF 4</p>
         <p>Some columns need your review before continuing.</p>
         <ColumnMappingEditor file={file} register={register} mapping={mapping} sheetReviewed={sheetReviewed}
@@ -1569,7 +1634,6 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
           </div></>}
         </div>
       )}
-      <PlantImportHistory withAuthRetry={withAuthRetry} />
     </section>
   );
 }

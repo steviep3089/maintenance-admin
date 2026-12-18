@@ -8,10 +8,10 @@ import {
 } from "./MaintenanceMode";
 import { useMaintenanceStatus } from "./useMaintenanceStatus";
 import { shouldShowMaintenance } from "./maintenanceStatus";
-import PlantBulkImport, { PlantAuditHistory } from "./PlantBulkImport";
+import PlantManagementView from "./PlantManagementView";
+import { getDivisionBadgeStyle, loadPlantPages } from "./plantManagementHelpers";
 import { normalizePlantTypeName } from "./plantImportWorkbook";
 import { PlantImportValidationError, plantImportErrorMessage } from "./plantImportErrors";
-import { assetIdSuggestions, hasDistinctIdentifiers, primaryIdentifier } from "./plantIdentifiers";
 import {
   MAINTENANCE_APP_URL,
   OPEN_APP_LABEL,
@@ -194,52 +194,6 @@ function formatDateTime(value) {
   const d = new Date(value);
   if (Number.isNaN(d.getTime())) return "";
   return d.toLocaleString();
-}
-
-const DIVISION_BADGE_STYLES = {
-  sitebatch: {
-    backgroundColor: "#e0f2fe",
-    color: "#0c4a6e",
-    border: "1px solid #7dd3fc",
-  },
-  south: {
-    backgroundColor: "#ecfdf5",
-    color: "#065f46",
-    border: "1px solid #6ee7b7",
-  },
-  midlands: {
-    backgroundColor: "#fef3c7",
-    color: "#92400e",
-    border: "1px solid #fcd34d",
-  },
-  north: {
-    backgroundColor: "#ede9fe",
-    color: "#5b21b6",
-    border: "1px solid #c4b5fd",
-  },
-};
-
-const DIVISION_BADGE_FALLBACK_PALETTE = [
-  { backgroundColor: "#ffe4e6", color: "#9f1239", border: "1px solid #fda4af" },
-  { backgroundColor: "#fef9c3", color: "#854d0e", border: "1px solid #fde047" },
-  { backgroundColor: "#dcfce7", color: "#166534", border: "1px solid #86efac" },
-  { backgroundColor: "#e0e7ff", color: "#3730a3", border: "1px solid #a5b4fc" },
-  { backgroundColor: "#fae8ff", color: "#86198f", border: "1px solid #e879f9" },
-  { backgroundColor: "#fef2f2", color: "#991b1b", border: "1px solid #fca5a5" },
-];
-
-function getDivisionBadgeStyle(divisionName) {
-  const normalized = (divisionName || "").trim().toLowerCase();
-  if (DIVISION_BADGE_STYLES[normalized]) {
-    return DIVISION_BADGE_STYLES[normalized];
-  }
-
-  let hash = 0;
-  for (let i = 0; i < normalized.length; i += 1) {
-    hash = (hash * 31 + normalized.charCodeAt(i)) >>> 0;
-  }
-  const idx = hash % DIVISION_BADGE_FALLBACK_PALETTE.length;
-  return DIVISION_BADGE_FALLBACK_PALETTE[idx];
 }
 
 function arraysOverlap(a, b) {
@@ -2518,17 +2472,14 @@ function UserManagementPage() {
    PLANT MANAGEMENT PAGE
    =========================== */
 
-function PlantManagementPage() {
+function PlantManagementPage({ currentUser }) {
   const [divisions, setDivisions] = useState([]);
   const [assets, setAssets] = useState([]);
   const [suppliers, setSuppliers] = useState([]);
   const [plantTypes, setPlantTypes] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [plantDataLoaded, setPlantDataLoaded] = useState(false);
   const [message, setMessage] = useState("");
-  const [divisionFilter, setDivisionFilter] = useState("all");
-  const [plantSearch, setPlantSearch] = useState("");
-  const [supplierFilter, setSupplierFilter] = useState("");
-  const [plantTypeFilter, setPlantTypeFilter] = useState("");
   const [newAssetCode, setNewAssetCode] = useState("");
   const [newDisplayName, setNewDisplayName] = useState("");
   const [newSerialNumber, setNewSerialNumber] = useState("");
@@ -2540,7 +2491,6 @@ function PlantManagementPage() {
   const [newSelectedDivisionIds, setNewSelectedDivisionIds] = useState([]);
   const [includeOtherDivision, setIncludeOtherDivision] = useState(false);
   const [otherDivisionName, setOtherDivisionName] = useState("");
-  const [editingAssetId, setEditingAssetId] = useState(null);
   const [editAssetCode, setEditAssetCode] = useState("");
   const [editDisplayName, setEditDisplayName] = useState("");
   const [editSerialNumber, setEditSerialNumber] = useState("");
@@ -2593,67 +2543,35 @@ function PlantManagementPage() {
     setLoading(true);
     setMessage("");
     try {
-      const { data: divisionRows, error: divisionError } = await withAuthRetry(() =>
-        supabase
-          .from("divisions")
-          .select("id, name")
-          .order("name", { ascending: true })
-      );
-      if (divisionError) {
-        throw divisionError;
-      }
+      const loadAll = (query) => loadPlantPages(withAuthRetry, query);
+      const divisionRows = await loadAll(() => supabase.from("divisions").select("id, name").order("name", { ascending: true }));
 
-      const [supplierResult, typeResult] = await Promise.all([
-        withAuthRetry(() => supabase.from("plant_suppliers").select("name").order("name")),
-        withAuthRetry(() => supabase.from("plant_types").select("name").order("name")),
+      const [supplierRows, typeRows] = await Promise.all([
+        loadAll(() => supabase.from("plant_suppliers").select("name").order("name")),
+        loadAll(() => supabase.from("plant_types").select("name").order("name")),
       ]);
-      if (supplierResult.error) throw supplierResult.error;
-      if (typeResult.error) throw typeResult.error;
-      setSuppliers(supplierResult.data || []);
-      setPlantTypes(typeResult.data || []);
+      setSuppliers(supplierRows);
+      setPlantTypes(typeRows);
 
       let assetRows = [];
-      const { data: primaryAssetRows, error: primaryAssetError } = await withAuthRetry(() =>
-        supabase
-          .from("plant_assets")
+      try {
+        assetRows = await loadAll(() => supabase.from("plant_assets")
           .select("id, asset_code, display_name, serial_number, machine_reg, machine_identifier, supplier, plant_type, division_id, is_active, created_at")
-          .order("asset_code", { ascending: true })
-      );
-
-      if (primaryAssetError) {
-        if (!hasMissingPlantIdentifierColumns(primaryAssetError)) {
-          throw primaryAssetError;
-        }
-
-        const { data: legacyAssetRows, error: legacyAssetError } = await withAuthRetry(() =>
-          supabase
-            .from("plant_assets")
-            .select("id, asset_code, display_name, supplier, plant_type, division_id, is_active, created_at")
-            .order("asset_code", { ascending: true })
-        );
-
-        if (legacyAssetError) {
-          throw legacyAssetError;
-        }
-
-        assetRows = (legacyAssetRows || []).map((row) => ({
+          .order("asset_code", { ascending: true }));
+      } catch (error) {
+        if (!hasMissingPlantIdentifierColumns(error)) throw error;
+        const legacyAssetRows = await loadAll(() => supabase.from("plant_assets")
+          .select("id, asset_code, display_name, supplier, plant_type, division_id, is_active, created_at")
+          .order("asset_code", { ascending: true }));
+        assetRows = legacyAssetRows.map((row) => ({
           ...row,
           serial_number: null,
           machine_reg: null,
         }));
-      } else {
-        assetRows = primaryAssetRows || [];
       }
 
-      const { data: mappingRows, error: mappingError } = await withAuthRetry(() =>
-        supabase
-          .from("plant_asset_divisions")
-          .select("asset_id, division_id, divisions(id, name)")
-      );
-
-      if (mappingError) {
-        throw mappingError;
-      }
+      const mappingRows = await loadAll(() => supabase.from("plant_asset_divisions")
+        .select("asset_id, division_id, divisions(id, name)").order("asset_id").order("division_id"));
 
       const divisionsById = new Map((divisionRows || []).map((d) => [d.id, d.name]));
       const mappingsByAssetId = new Map();
@@ -2670,6 +2588,7 @@ function PlantManagementPage() {
 
       const normalizedAssets = (assetRows || []).map((assetRow) => {
         const mappedDivisions = mappingsByAssetId.get(assetRow.id) || [];
+        const mappedDivisionIds = mappedDivisions.map((division) => division.id);
         if (mappedDivisions.length === 0 && assetRow.division_id) {
           mappedDivisions.push({
             id: assetRow.division_id,
@@ -2679,6 +2598,7 @@ function PlantManagementPage() {
 
         return {
           ...assetRow,
+          mapped_division_ids: mappedDivisionIds,
           division_ids: mappedDivisions.map((d) => d.id),
           division_names: mappedDivisions
             .map((d) => d.name)
@@ -2689,10 +2609,12 @@ function PlantManagementPage() {
 
       setDivisions(divisionRows || []);
       setAssets(normalizedAssets);
+      setPlantDataLoaded(true);
 
       if (newSelectedDivisionIds.length === 0 && (divisionRows || []).length > 0) {
         setNewSelectedDivisionIds([divisionRows[0].id]);
       }
+      return true;
     } catch (err) {
       setMessage(plantImportErrorMessage(err, "load plant data"));
     } finally {
@@ -2812,6 +2734,8 @@ function PlantManagementPage() {
 
     setLoading(true);
     setMessage("");
+    let assetInserted = false;
+    let assetInsertAttempted = false;
     try {
       await checkNewAssetId(assetCode);
       const divisionIdsForInsert = await resolveDivisionIdsForSave({
@@ -2829,6 +2753,7 @@ function PlantManagementPage() {
       const plantType = await resolveCatalogName("plant_type", newPlantType);
 
       let insertedAsset = null;
+      assetInsertAttempted = true;
       const { data: insertedAssetPrimary, error: insertAssetPrimaryError } = await withAuthRetry(() =>
         supabase
           .from("plant_assets")
@@ -2875,6 +2800,7 @@ function PlantManagementPage() {
       } else {
         insertedAsset = insertedAssetPrimary;
       }
+      assetInserted = true;
 
       const { error: mapInsertError } = await withAuthRetry(() =>
         supabase
@@ -2902,17 +2828,21 @@ function PlantManagementPage() {
       setNewSelectedDivisionIds([]);
       setIncludeOtherDivision(false);
       setOtherDivisionName("");
-      setMessage("Plant item added.");
-      await loadPlantData();
+      const refreshed = await loadPlantData();
+      setMessage(refreshed ? "Plant item added." : "Plant item added, but the register could not be refreshed. Reload the page.");
+      return true;
     } catch (err) {
-      setMessage(`Error adding plant item: ${plantSaveError(err)}`);
+      setMessage(assetInserted
+        ? "The plant item was added, but its regions may not have been saved. Reload the register and check it before retrying."
+        : err?.code === "23505" ? plantSaveError(err) : assetInsertAttempted
+          ? "The plant item may have been added. Reload the register and check it before retrying."
+          : `Error adding plant item: ${plantSaveError(err)}`);
     } finally {
       setLoading(false);
     }
   }
 
   function startEditAsset(assetRow) {
-    setEditingAssetId(assetRow.id);
     setEditAssetCode(assetRow.asset_code || "");
     setEditDisplayName(assetRow.display_name || "");
     setEditSerialNumber(assetRow.serial_number || "");
@@ -2927,7 +2857,6 @@ function PlantManagementPage() {
   }
 
   function cancelEditAsset() {
-    setEditingAssetId(null);
     setEditAssetCode("");
     setEditDisplayName("");
     setEditSerialNumber("");
@@ -2969,6 +2898,8 @@ function PlantManagementPage() {
 
     setSavingAssetId(assetRow.id);
     setMessage("");
+    let assetWriteStarted = false;
+    let assetUpdated = false;
     try {
       if (assetCode.toLowerCase() !== String(assetRow.asset_code || "").trim().toLowerCase()) {
         await checkNewAssetId(assetCode);
@@ -2983,10 +2914,11 @@ function PlantManagementPage() {
         throw new Error("Please select at least one division.");
       }
 
-      const primaryDivisionId = divisionIdsForUpdate[0];
+      const primaryDivisionId = divisionIdsForUpdate.includes(assetRow.division_id) ? assetRow.division_id : divisionIdsForUpdate[0];
       const supplier = await resolveCatalogName("supplier", editSupplier);
       const plantType = await resolveCatalogName("plant_type", editPlantType);
 
+      assetWriteStarted = true;
       const { error: updatePrimaryError } = await withAuthRetry(() =>
         supabase
           .from("plant_assets")
@@ -3025,38 +2957,39 @@ function PlantManagementPage() {
           throw updateLegacyError;
         }
       }
+      assetUpdated = true;
 
-      const { error: deleteMappingsError } = await withAuthRetry(() =>
-        supabase
-          .from("plant_asset_divisions")
-          .delete()
-          .eq("asset_id", assetRow.id)
-      );
-
-      if (deleteMappingsError) {
-        throw deleteMappingsError;
-      }
-
-      const { error: insertMappingsError } = await withAuthRetry(() =>
-        supabase
-          .from("plant_asset_divisions")
-          .insert(
-            divisionIdsForUpdate.map((divisionId) => ({
+      const existingDivisionIds = assetRow.mapped_division_ids || assetRow.division_ids || [];
+      const additions = divisionIdsForUpdate.filter((id) => !existingDivisionIds.includes(id));
+      const removals = existingDivisionIds.filter((id) => !divisionIdsForUpdate.includes(id));
+      if (additions.length) {
+        const { error: insertMappingsError } = await withAuthRetry(() =>
+          supabase.from("plant_asset_divisions").insert(
+            additions.map((divisionId) => ({
               asset_id: assetRow.id,
               division_id: divisionId,
             }))
           )
-      );
-
-      if (insertMappingsError) {
-        throw insertMappingsError;
+        );
+        if (insertMappingsError) throw insertMappingsError;
+      }
+      if (removals.length) {
+        const { error: deleteMappingsError } = await withAuthRetry(() =>
+          supabase.from("plant_asset_divisions").delete().eq("asset_id", assetRow.id).in("division_id", removals)
+        );
+        if (deleteMappingsError) throw deleteMappingsError;
       }
 
-      setMessage("Plant item updated.");
       cancelEditAsset();
-      await loadPlantData();
+      const refreshed = await loadPlantData();
+      setMessage(refreshed ? "Plant item updated." : "Plant item updated, but the register could not be refreshed. Reload the page.");
+      return true;
     } catch (err) {
-      setMessage(`Error updating plant item: ${plantSaveError(err)}`);
+      setMessage(assetUpdated
+        ? "The plant item may have been partly updated. Reload the register and check its details and regions before retrying."
+        : err?.code === "23505" ? plantSaveError(err) : assetWriteStarted
+        ? "The plant item may have been partly updated. Reload the register and check its details and regions before retrying."
+        : `Error updating plant item: ${plantSaveError(err)}`);
     } finally {
       setSavingAssetId(null);
     }
@@ -3081,395 +3014,37 @@ function PlantManagementPage() {
         throw error;
       }
 
-      setMessage("Plant item deleted.");
-      await loadPlantData();
+      const refreshed = await loadPlantData();
+      setMessage(refreshed ? "Plant item deleted." : "Plant item deleted, but the register could not be refreshed. Reload the page.");
     } catch (err) {
-      setMessage(`Error deleting plant item: ${err.message}`);
+      setMessage(plantImportErrorMessage(err, "delete the plant item"));
     } finally {
       setLoading(false);
     }
   }
 
-  const filteredAssets = assets.filter((item) => {
-    return (divisionFilter === "all" || (Array.isArray(item.division_ids) && item.division_ids.includes(divisionFilter)))
-      && (!supplierFilter || item.supplier === supplierFilter)
-      && (!plantTypeFilter || item.plant_type === plantTypeFilter)
-      && [item.asset_code, item.display_name, item.serial_number, item.machine_reg, item.machine_identifier, item.supplier, item.plant_type]
-        .some((value) => String(value || "").toLowerCase().includes(plantSearch.trim().toLowerCase()));
-  });
+  function resetNewAsset() {
+    setNewAssetCode(""); setNewDisplayName(""); setNewSerialNumber(""); setNewMachineReg("");
+    setNewMachineIdentifier(""); setNewAssetIdSource(""); setNewSupplier(""); setNewPlantType("");
+    setNewSelectedDivisionIds([]); setIncludeOtherDivision(false); setOtherDivisionName(""); setMessage("");
+  }
 
-  return (
-    <div style={{ padding: 30, maxWidth: 1200, margin: "0 auto" }}>
-      <h2 style={{ marginBottom: 20 }}>Plant Management</h2>
-      <p style={{ color: "#666", marginBottom: 20 }}>
-        Add and remove plant items and assign each one to a division.
-      </p>
-
-      <div
-        style={{
-          border: "1px solid #e5e7eb",
-          borderRadius: 8,
-          padding: 16,
-          marginBottom: 20,
-          backgroundColor: "#fff",
-        }}
-      >
-        <h3 style={{ marginTop: 0 }}>Add Plant Item</h3>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 10 }}>
-          <input
-            type="text"
-            placeholder="Asset ID"
-            value={newAssetCode}
-            onChange={(e) => setNewAssetCode(e.target.value)}
-            style={{ padding: 10, borderRadius: 6, border: "1px solid #ddd" }}
-          />
-          <input
-            type="text"
-            placeholder="Plant description (optional)"
-            value={newDisplayName}
-            onChange={(e) => setNewDisplayName(e.target.value)}
-            style={{ padding: 10, borderRadius: 6, border: "1px solid #ddd" }}
-          />
-          <input type="text" placeholder="Machine Reg / Serial Number (optional)" value={newMachineIdentifier}
-            onChange={(e) => setNewMachineIdentifier(e.target.value)} style={{ padding: 10, borderRadius: 6, border: "1px solid #ddd" }} />
-          <input type="text" list="plant-suppliers" placeholder="Supplier (optional)" value={newSupplier}
-            onChange={(e) => setNewSupplier(e.target.value)} style={{ padding: 10, borderRadius: 6, border: "1px solid #ddd" }} />
-          <input type="text" list="plant-types" placeholder="Plant type (optional)" value={newPlantType}
-            onChange={(e) => setNewPlantType(e.target.value)} style={{ padding: 10, borderRadius: 6, border: "1px solid #ddd" }} />
-          <datalist id="plant-suppliers">{suppliers.map((item) => <option key={item.name} value={item.name} />)}</datalist>
-          <datalist id="plant-types">{plantTypes.map((item) => <option key={item.name} value={item.name} />)}</datalist>
-          <button
-            onClick={addPlantAsset}
-            disabled={loading}
-            style={{
-              border: "none",
-              borderRadius: 6,
-              backgroundColor: "#22c55e",
-              color: "#fff",
-              padding: "10px 14px",
-              cursor: loading ? "not-allowed" : "pointer",
-            }}
-          >
-            Add
-          </button>
-        </div>
-        <details style={{ marginTop: 10 }}><summary>Additional identifiers</summary>
-          <label>Machine registration <input value={newMachineReg} onChange={(e) => setNewMachineReg(e.target.value)} /></label>{" "}
-          <label>Serial number <input value={newSerialNumber} onChange={(e) => setNewSerialNumber(e.target.value)} /></label>
-        </details>
-        {!newAssetCode && (() => {
-          const suggestions = assetIdSuggestions({ machine_identifier: newMachineIdentifier, machine_reg: newMachineReg, serial_number: newSerialNumber });
-          const selected = suggestions.find((item) => item.field === newAssetIdSource) || suggestions[0];
-          return selected && <div style={{ marginTop: 10 }}>
-            <label>Use an existing identifier as the Asset ID{" "}
-              <select value={selected.field} onChange={(e) => setNewAssetIdSource(e.target.value)}>
-                {suggestions.map((item) => <option key={item.field} value={item.field}>{item.label}: {item.value}</option>)}
-              </select>
-            </label>{" "}
-            <button type="button" disabled={loading} onClick={() => selectNewAssetId(selected.value)}>Check and use Asset ID</button>
-          </div>;
-        })()}
-        <div
-          style={{
-            marginTop: 10,
-            border: "1px solid #e5e7eb",
-            borderRadius: 8,
-            padding: 10,
-            display: "grid",
-            gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
-            gap: 8,
-          }}
-        >
-          {divisions.map((division) => (
-            <label key={`new-${division.id}`} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
-              <input
-                type="checkbox"
-                checked={newSelectedDivisionIds.includes(division.id)}
-                onChange={() => toggleNewDivisionId(division.id)}
-              />
-              <span>{division.name}</span>
-            </label>
-          ))}
-        </div>
-        <div style={{ marginTop: 10, display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 14 }}>
-            <input
-              type="checkbox"
-              checked={includeOtherDivision}
-              onChange={(e) => setIncludeOtherDivision(e.target.checked)}
-            />
-            <span>Other division</span>
-          </label>
-          {includeOtherDivision && (
-            <input
-              type="text"
-              value={otherDivisionName}
-              onChange={(e) => setOtherDivisionName(e.target.value)}
-              placeholder="Enter new division name"
-              style={{ padding: 8, borderRadius: 6, border: "1px solid #ddd", minWidth: 260 }}
-            />
-          )}
-        </div>
-      </div>
-
-      <PlantBulkImport onImported={loadPlantData} withAuthRetry={withAuthRetry} divisions={divisions}
-        suppliers={suppliers} plantTypes={plantTypes} assets={assets} />
-
-      <div style={{ marginBottom: 12 }}>
-        <label style={{ marginRight: 8, fontWeight: 600 }}>Division:</label>
-        <select
-          value={divisionFilter}
-          onChange={(e) => setDivisionFilter(e.target.value)}
-          style={{ padding: 8, borderRadius: 6, border: "1px solid #ddd" }}
-        >
-          <option value="all">All Divisions</option>
-          {divisions.map((division) => (
-            <option key={division.id} value={division.id}>
-              {division.name}
-            </option>
-          ))}
-        </select>
-        {" "}<input aria-label="Search plant" placeholder="Search plant" value={plantSearch} onChange={(e) => setPlantSearch(e.target.value)} />
-        {" "}<select aria-label="Filter by supplier" value={supplierFilter} onChange={(e) => setSupplierFilter(e.target.value)}>
-          <option value="">All suppliers</option>{suppliers.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}
-        </select>
-        {" "}<select aria-label="Filter by plant type" value={plantTypeFilter} onChange={(e) => setPlantTypeFilter(e.target.value)}>
-          <option value="">All plant types</option>{plantTypes.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}
-        </select>
-      </div>
-
-      {message && (
-        <div
-          style={{
-            marginBottom: 12,
-            padding: 10,
-            borderRadius: 6,
-            backgroundColor: message.startsWith("Error") ? "#fee2e2" : "#dcfce7",
-            color: message.startsWith("Error") ? "#991b1b" : "#166534",
-          }}
-        >
-          {message}
-        </div>
-      )}
-
-      <div style={{ border: "1px solid #e5e7eb", borderRadius: 8, overflowX: "auto" }}>
-        <table style={{ width: "100%", borderCollapse: "collapse" }}>
-          <thead>
-            <tr style={{ backgroundColor: "#f9fafb" }}>
-              <th style={{ textAlign: "left", padding: 10 }}>Asset ID</th>
-              <th style={{ textAlign: "left", padding: 10 }}>Plant Description</th>
-              <th style={{ textAlign: "left", padding: 10 }}>Machine Reg / Serial Number</th>
-              <th style={{ textAlign: "left", padding: 10 }}>Supplier</th>
-              <th style={{ textAlign: "left", padding: 10 }}>Plant Type</th>
-              <th style={{ textAlign: "left", padding: 10 }}>Divisions</th>
-              <th style={{ textAlign: "left", padding: 10 }}>Action</th>
-            </tr>
-          </thead>
-          <tbody>
-            {filteredAssets.map((assetRow) => {
-              const isEditing = editingAssetId === assetRow.id;
-              const isSaving = savingAssetId === assetRow.id;
-              const primary = primaryIdentifier(assetRow);
-              const identifierValues = { machine_identifier: editMachineIdentifier, machine_reg: editMachineReg, serial_number: editSerialNumber };
-              const identifierSetters = { machine_identifier: setEditMachineIdentifier, machine_reg: setEditMachineReg, serial_number: setEditSerialNumber };
-              return (
-                <tr key={assetRow.id} style={{ borderTop: "1px solid #f1f5f9" }}>
-                  <td style={{ padding: 10 }}>
-                    {isEditing ? (
-                      <input
-                        type="text"
-                        value={editAssetCode}
-                        onChange={(e) => setEditAssetCode(e.target.value)}
-                        style={{ width: "100%", padding: 8, borderRadius: 6, border: "1px solid #ddd" }}
-                      />
-                    ) : (
-                      assetRow.asset_code
-                    )}
-                  </td>
-                  <td style={{ padding: 10 }}>
-                    {isEditing ? (
-                      <input
-                        type="text"
-                        value={editDisplayName}
-                        onChange={(e) => setEditDisplayName(e.target.value)}
-                        style={{ width: "100%", padding: 8, borderRadius: 6, border: "1px solid #ddd" }}
-                      />
-                    ) : (
-                      assetRow.display_name || "-"
-                    )}
-                  </td>
-                  <td style={{ padding: 10 }}>
-                    {isEditing ? <input aria-label="Edit Machine Reg / Serial Number" value={identifierValues[primary.field]}
-                      onChange={(e) => identifierSetters[primary.field](e.target.value)} /> : primary.value || "-"}
-                    {isEditing && primary.field !== "machine_identifier" && <div>
-                      Saved as {primary.field === "machine_reg" ? "machine registration" : "serial number"}.
-                    </div>}
-                    {(isEditing || hasDistinctIdentifiers(assetRow)) && <details>
-                      <summary>Additional identifiers</summary>
-                      {[["machine_identifier", "Combined identifier"], ["machine_reg", "Machine registration"], ["serial_number", "Serial number"]]
-                        .filter(([field]) => field !== primary.field)
-                        .map(([field, label]) => isEditing
-                          ? <label key={field}>{label} <input value={identifierValues[field]} onChange={(e) => identifierSetters[field](e.target.value)} /></label>
-                          : assetRow[field] && <div key={field}>{label}: {assetRow[field]}</div>)}
-                    </details>}
-                  </td>
-                  <td style={{ padding: 10 }}>
-                    {isEditing ? <input aria-label="Edit supplier" list="plant-suppliers" value={editSupplier} onChange={(e) => setEditSupplier(e.target.value)} /> : assetRow.supplier || "-"}
-                  </td>
-                  <td style={{ padding: 10 }}>
-                    {isEditing ? <input aria-label="Edit plant type" list="plant-types" value={editPlantType} onChange={(e) => setEditPlantType(e.target.value)} /> : assetRow.plant_type || "-"}
-                  </td>
-                  <td style={{ padding: 10 }}>
-                    {isEditing ? (
-                      <div>
-                        <div
-                          style={{
-                            border: "1px solid #e5e7eb",
-                            borderRadius: 8,
-                            padding: 8,
-                            display: "grid",
-                            gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
-                            gap: 6,
-                          }}
-                        >
-                          {divisions.map((division) => (
-                            <label key={`edit-${assetRow.id}-${division.id}`} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
-                              <input
-                                type="checkbox"
-                                checked={editSelectedDivisionIds.includes(division.id)}
-                                onChange={() => toggleEditDivisionId(division.id)}
-                              />
-                              <span>{division.name}</span>
-                            </label>
-                          ))}
-                        </div>
-                        <label style={{ marginTop: 6, display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
-                          <input
-                            type="checkbox"
-                            checked={editIncludeOtherDivision}
-                            onChange={(e) => setEditIncludeOtherDivision(e.target.checked)}
-                          />
-                          <span>Other division</span>
-                        </label>
-                        {editIncludeOtherDivision && (
-                          <input
-                            type="text"
-                            value={editOtherDivisionName}
-                            onChange={(e) => setEditOtherDivisionName(e.target.value)}
-                            placeholder="Enter new division name"
-                            style={{ width: "100%", marginTop: 6, padding: 8, borderRadius: 6, border: "1px solid #ddd" }}
-                          />
-                        )}
-                      </div>
-                    ) : (
-                      (assetRow.division_names && assetRow.division_names.length > 0)
-                        ? (
-                          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                            {assetRow.division_names.map((divisionName) => {
-                              const badgeStyle = getDivisionBadgeStyle(divisionName);
-                              return (
-                                <span
-                                  key={`${assetRow.id}-${divisionName}`}
-                                  style={{
-                                    fontSize: 11,
-                                    fontWeight: 600,
-                                    padding: "2px 8px",
-                                    borderRadius: 999,
-                                    backgroundColor: badgeStyle.backgroundColor,
-                                    color: badgeStyle.color,
-                                    border: badgeStyle.border,
-                                  }}
-                                >
-                                  {divisionName}
-                                </span>
-                              );
-                            })}
-                          </div>
-                        )
-                        : "-"
-                    )}
-                  </td>
-                  <td style={{ padding: 10 }}>
-                    {isEditing ? (
-                      <div style={{ display: "flex", gap: 8 }}>
-                        <button
-                          onClick={() => saveAssetEdits(assetRow)}
-                          disabled={isSaving}
-                          style={{
-                            border: "none",
-                            backgroundColor: "#22c55e",
-                            color: "#fff",
-                            borderRadius: 6,
-                            padding: "6px 10px",
-                            cursor: isSaving ? "not-allowed" : "pointer",
-                          }}
-                        >
-                          {isSaving ? "Saving..." : "Save"}
-                        </button>
-                        <button
-                          onClick={cancelEditAsset}
-                          disabled={isSaving}
-                          style={{
-                            border: "1px solid #94a3b8",
-                            backgroundColor: "#fff",
-                            color: "#334155",
-                            borderRadius: 6,
-                            padding: "6px 10px",
-                            cursor: isSaving ? "not-allowed" : "pointer",
-                          }}
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    ) : (
-                      <div style={{ display: "flex", gap: 8 }}>
-                        <button
-                          onClick={() => startEditAsset(assetRow)}
-                          disabled={loading}
-                          style={{
-                            border: "1px solid #2563eb",
-                            backgroundColor: "#fff",
-                            color: "#2563eb",
-                            borderRadius: 6,
-                            padding: "6px 10px",
-                            cursor: loading ? "not-allowed" : "pointer",
-                          }}
-                        >
-                          Edit
-                        </button>
-                        <button
-                          onClick={() => deletePlantAsset(assetRow.id, assetRow.asset_code)}
-                          disabled={loading}
-                          style={{
-                            border: "none",
-                            backgroundColor: "#ef4444",
-                            color: "#fff",
-                            borderRadius: 6,
-                            padding: "6px 10px",
-                            cursor: loading ? "not-allowed" : "pointer",
-                          }}
-                        >
-                          Delete
-                        </button>
-                        <PlantAuditHistory assetId={assetRow.id} withAuthRetry={withAuthRetry} />
-                      </div>
-                    )}
-                  </td>
-                </tr>
-              );
-            })}
-            {!loading && filteredAssets.length === 0 && (
-              <tr>
-                <td colSpan={6} style={{ padding: 14, color: "#6b7280" }}>
-                  No plant items found for this filter.
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  );
+  return <PlantManagementView
+    assets={assets} divisions={divisions} suppliers={suppliers} plantTypes={plantTypes}
+    loading={loading} dataLoaded={plantDataLoaded} saving={!!savingAssetId} message={message} withAuthRetry={withAuthRetry} currentUser={currentUser}
+    onImported={async () => { if (!await loadPlantData()) throw new Error("Plant data refresh failed"); }} onAdd={addPlantAsset} onEdit={startEditAsset} onSave={saveAssetEdits}
+    onCancelEdit={cancelEditAsset} onResetAdd={resetNewAsset} onDelete={deletePlantAsset}
+    addForm={{ assetCode: newAssetCode, setAssetCode: setNewAssetCode, description: newDisplayName, setDescription: setNewDisplayName,
+      serial: newSerialNumber, setSerial: setNewSerialNumber, registration: newMachineReg, setRegistration: setNewMachineReg,
+      identifier: newMachineIdentifier, setIdentifier: setNewMachineIdentifier, idSource: newAssetIdSource, setIdSource: setNewAssetIdSource,
+      supplier: newSupplier, setSupplier: setNewSupplier, plantType: newPlantType, setPlantType: setNewPlantType,
+      divisionIds: newSelectedDivisionIds, toggleDivision: toggleNewDivisionId, other: includeOtherDivision, setOther: setIncludeOtherDivision,
+      otherName: otherDivisionName, setOtherName: setOtherDivisionName, chooseId: selectNewAssetId }}
+    editForm={{ assetCode: editAssetCode, setAssetCode: setEditAssetCode, description: editDisplayName, setDescription: setEditDisplayName,
+      serial: editSerialNumber, setSerial: setEditSerialNumber, registration: editMachineReg, setRegistration: setEditMachineReg,
+      identifier: editMachineIdentifier, setIdentifier: setEditMachineIdentifier, supplier: editSupplier, setSupplier: setEditSupplier,
+      plantType: editPlantType, setPlantType: setEditPlantType, divisionIds: editSelectedDivisionIds, toggleDivision: toggleEditDivisionId,
+      other: editIncludeOtherDivision, setOther: setEditIncludeOtherDivision, otherName: editOtherDivisionName, setOtherName: setEditOtherDivisionName }} />;
 }
 
 /* ===========================
@@ -6411,7 +5986,7 @@ export default function App() {
       {activeTab === "defects" && <DefectsPage activeTab={activeTab} key="defects" />}
       {activeTab === "tasks" && <ActionTaskPage activeTab={activeTab} key="tasks" />}
       {activeTab === "users" && <UserManagementPage key="users" />}
-      {activeTab === "plant" && <PlantManagementPage key="plant" />}
+      {activeTab === "plant" && <PlantManagementPage key="plant" currentUser={session?.user} />}
     </div>
   );
 }

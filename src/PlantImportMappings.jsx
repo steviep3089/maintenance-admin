@@ -5,7 +5,7 @@ import { findSavedMapping, reconcileKey } from "./plantImportMappings";
 
 const labels = { regions: "Division", suppliers: "Supplier", plant_types: "Plant type" };
 
-export default function PlantImportMappings({ profile, mappings, options, onChanged, disabled }) {
+export default function PlantImportMappings({ profile, mappings, options, onChanged, disabled, standalone = false }) {
   const [kind, setKind] = useState("regions");
   const [source, setSource] = useState("");
   const [target, setTarget] = useState("");
@@ -13,6 +13,7 @@ export default function PlantImportMappings({ profile, mappings, options, onChan
   const [candidates, setCandidates] = useState(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
+  const [search, setSearch] = useState("");
   function currentMapping(category, incoming) {
     return mappings.find((item) => item.kind === category && item.source_key === reconcileKey(category, incoming)) ?? null;
   }
@@ -64,7 +65,8 @@ export default function PlantImportMappings({ profile, mappings, options, onChan
       setMessage(plantImportErrorMessage(error, "load previous decisions"));
     } finally { setBusy(false); }
   }
-  return <details className="plant-issue-group"><summary>Manage import mappings ({mappings.length})</summary>
+  const Container = standalone ? "section" : "details";
+  return <Container className={`plant-issue-group${standalone ? " pm-mapping-management" : ""}`}>{standalone ? <h3>Manage import mappings</h3> : <summary>Manage import mappings ({mappings.length})</summary>}
     <p>Saved mappings apply to future imports. Existing exact catalogue names always take precedence.</p>
     <div className="plant-import-inline-fields">
       <label>Category<select value={kind} disabled={disabled || busy} onChange={(event) => { setKind(event.target.value); setTarget(""); setExpectedMapping(currentMapping(event.target.value, source)); }}>
@@ -77,21 +79,26 @@ export default function PlantImportMappings({ profile, mappings, options, onChan
     </div>
     <button type="button" className="plant-btn plant-btn-primary" disabled={disabled || busy || !source.trim() || !target}
       onClick={() => save(kind, source, target, expectedMapping, true)}>Save mapping</button>
-    {mappings.length > 0 && <div className="plant-import-table-wrap"><table className="plant-import-table">
-      <thead><tr><th>Category</th><th>Incoming name</th><th>Existing name</th><th>Status</th><th /></tr></thead>
-      <tbody>{mappings.map((item) => <tr key={`${item.kind}:${item.source_key}`}>
-        <td>{labels[item.kind]}</td><td>{item.source_name}</td><td>{item.target_name}</td>
-        <td>{findSavedMapping(item.kind, item.source_name, options[item.kind], mappings).status === "valid" ? "Available" : "Requires review"}</td>
-        <td><button type="button" className="plant-btn plant-btn-link" disabled={disabled || busy}
+    <label>Search saved mappings <input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search incoming or existing names" /></label>
+    {Object.entries({ regions: "Regional mappings", suppliers: "Supplier mappings", plant_types: "Plant type mappings" }).map(([category, heading]) => {
+      const entries = mappings.filter((item) => item.kind === category && `${item.source_name} ${item.target_name}`.toLowerCase().includes(search.trim().toLowerCase()));
+      return <section key={category}><h4>{heading}</h4>
+      {entries.length === 0 ? <p>No saved mappings match.</p> : <div className="plant-import-table-wrap"><table className="plant-import-table">
+      <thead><tr><th>Incoming name</th><th>Existing name</th><th>Status</th><th>Actions</th></tr></thead>
+      <tbody>{entries.map((item) => <tr key={`${item.kind}:${item.source_key}`}>
+        <td data-label="Incoming name">{item.source_name}</td><td data-label="Existing name">{item.target_name}</td>
+        <td data-label="Status">{findSavedMapping(item.kind, item.source_name, options[item.kind], mappings).status === "valid" ? "Available" : "Requires review"}</td>
+        <td data-label="Actions"><button type="button" className="plant-btn plant-btn-link" disabled={disabled || busy}
           onClick={() => { setKind(item.kind); setSource(item.source_name); setTarget(item.target_name); setExpectedMapping(item); }}>Amend</button>{" "}
           <button type="button" className="plant-btn plant-btn-link" disabled={disabled || busy}
             onClick={() => save(item.kind, item.source_name, null, item)}>Remove</button></td>
       </tr>)}</tbody>
-    </table></div>}
-    <details><summary>Review previous import decisions</summary>
+    </table></div>}</section>;
+    })}
+    <details open={standalone ? true : undefined}><summary>Previous import decisions awaiting approval</summary>
       <p>Previous decisions are not saved mappings until an administrator approves them.</p>
       <button type="button" className="plant-btn plant-btn-secondary" disabled={disabled || busy} onClick={loadHistory}>Load previous decisions</button>
-      {candidates && <ul>{candidates.map((item) => {
+      {candidates && <ul>{candidates.filter((item) => `${item.source} ${item.target}`.toLowerCase().includes(search.trim().toLowerCase())).map((item) => {
         const key = reconcileKey(item.kind, item.source);
         const existing = mappings.find((mapping) => mapping.kind === item.kind && mapping.source_key === key);
         const target = findSavedMapping(item.kind, item.source, options[item.kind], [{
@@ -111,5 +118,5 @@ export default function PlantImportMappings({ profile, mappings, options, onChan
       })}</ul>}
     </details>
     {message && <p role="status">{message}</p>}
-  </details>;
+  </Container>;
 }
