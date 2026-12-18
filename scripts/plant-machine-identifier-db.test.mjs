@@ -705,3 +705,45 @@ test("non-superuser migration and rollback preserve existing role and schema gra
     await db.close();
   }
 });
+
+test("removing allocation preserves machinery, history, grants and normal imports", async () => {
+  const db = await setup();
+  try {
+    await confirm(db, randomUUID(), [row("BUSINESS-1", {
+      action: "create", machine_reg: "REG 123", serial_number: "SERIAL-1", machine_identifier: "COMBINED-1",
+    })]);
+    const history = await confirm(db, randomUUID(), [row("AUTO-000009", {
+      action: "create", asset_id_generated: true,
+    })]);
+    await db.exec("reset role; set role plant_deployer");
+    await db.exec("grant plant_import_executor to plant_deployer with admin false, inherit false, set false granted by current_user");
+    const snapshot = async () => (await db.query(`
+      select
+        (select jsonb_agg(to_jsonb(a) order by a.id) from public.plant_assets a) as assets,
+        (select jsonb_agg(to_jsonb(h) order by h.reference) from public.plant_import_history h) as history,
+        (select jsonb_agg(to_jsonb(m) order by m.roleid,m.member,m.grantor)
+         from pg_auth_members m where m.roleid='plant_import_executor'::regrole) as memberships,
+        (select nspacl::text from pg_namespace where nspname='public') as schema_grants
+    `)).rows[0];
+    const before = await snapshot();
+    const migration = await readFile(new URL("../supabase/sql/plant-import/20261218_remove_asset_id_generation.sql", import.meta.url), "utf8");
+    await db.exec(migration);
+    assert.deepEqual(await snapshot(), before);
+    assert.deepEqual((await db.query(`
+      select to_regprocedure('public.allocate_plant_asset_ids(integer)') is null as no_allocator,
+        to_regclass('public.plant_asset_id_reference_seq') is null as no_sequence
+    `)).rows[0], { no_allocator: true, no_sequence: true });
+    await db.exec(`reset role; set role authenticated; set request.jwt.claim.sub = '${admin}'`);
+    const probe = { row_number: 2, asset_code: " business-1 ", description: "", serial_number: "", machine_reg: "", divisions: "" };
+    assert.equal((await preview(db, [probe]))[0].existing, true);
+    assert.equal((await preview(db, [{ ...probe, asset_code: "UNUSED" }]))[0].existing, false);
+    const result = await confirm(db, randomUUID(), [row("REG 456", { action: "create", machine_reg: "REG 456" })]);
+    assert.equal(result[0].outcome, "created");
+    const created = (await db.query("select machine_reg, serial_number, machine_identifier from public.plant_assets where asset_code='REG 456'")).rows[0];
+    assert.deepEqual(created, { machine_reg: "REG 456", serial_number: null, machine_identifier: null });
+    assert.equal(history[0].asset_id_generated, true);
+    await assert.rejects(confirm(db, randomUUID(), [row("reg 456", { action: "create" })]), /already exists|duplicate/i);
+  } finally {
+    await db.close();
+  }
+});

@@ -131,10 +131,11 @@ copy an unclassified identifier into either field or store N/A as a value.
 No Contracts or mobile deployment is part of this change.
 
 The machinery review lists automatic numeric conversions for optional checking.
-Missing Asset IDs require a manual ID, a generated ID, or explicit exclusion.
-Generated references use a database sequence and the `AUTO-` prefix; allocation
-does not create machinery, can leave gaps, and the normal unique constraint is
-checked again at confirmation. Missing IDs, duplicate or possible matching records, and other errors
+Missing Asset IDs require administrator approval of an available registration,
+serial number or combined identifier, a manually entered ID, or explicit
+exclusion. The proposed ID is checked against existing records and the workbook;
+the database checks again when saving. The chosen value does not change the
+classification or content of the original identifier. Missing IDs, duplicate or possible matching records, and other errors
 are grouped separately. Issue counts distinguish decisions from affected rows;
 optional numeric conversion reviews are not counted as outstanding decisions.
 Records can be searched and paged. The final confirmation
@@ -180,7 +181,7 @@ reference, outcomes, decisions, reasons and values. Administrators can page
 through import history and view or download reports as CSV or Excel. Treat
 these reports as operational data.
 
-Run `node --test scripts\plant-import.test.mjs scripts\plant-machine-identifier-db.test.mjs`
+Run `node --test scripts\plant-import.test.mjs scripts\plant-identifiers.test.mjs scripts\plant-machine-identifier-db.test.mjs`
 and `npm run build` before a release. After separate approval, check for collisions using the exact
 `lower(regexp_replace(asset_code, '^[[:space:]]+|[[:space:]]+$', '', 'g'))`
 expression. Resolve collisions through a separately approved, auditable process;
@@ -197,6 +198,19 @@ window and recheck immediately beforehand. Isolated PostgreSQL 17 tests covered
 concurrent allocation, confirmation retries and conflicting manual Asset IDs;
 repeat these checks on a representative non-production environment before release.
 In-memory PGlite tests do not establish multi-session concurrency.
+
+The subsequent `20261218_remove_asset_id_generation.sql` removes the allocator
+RPC and its sequence without modifying existing records or historical reports.
+Rehearse it with the authorised deployment role and deploy it alongside the
+updated portal; the previous portal's generation controls will no longer work.
+Do not restore the allocator when rolling back the portal. A rollback to a
+compatible portal or a reviewed forward fix must keep generation disabled.
+The `plant-identifier-recovery-20261218` tag contains a tested recovery based on
+the previous portal with generation removed. If needed, restore its
+`src/App.jsx` and `src/PlantBulkImport.jsx` into a clean release branch, review
+the diff, then commit and deploy the portal. It supports manually entered IDs
+and exclusions but does not include the newer identifier suggestions or compact
+presentation. Leave the allocator-removal migration in place.
 
 The preview uses definer rights for duplicate detection, but only administrators
 may invoke it and inactive assets return no details. The confirmation wrapper

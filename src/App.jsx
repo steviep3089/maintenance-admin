@@ -10,7 +10,8 @@ import { useMaintenanceStatus } from "./useMaintenanceStatus";
 import { shouldShowMaintenance } from "./maintenanceStatus";
 import PlantBulkImport, { PlantAuditHistory } from "./PlantBulkImport";
 import { normalizePlantTypeName } from "./plantImportWorkbook";
-import { plantImportErrorMessage } from "./plantImportErrors";
+import { PlantImportValidationError, plantImportErrorMessage } from "./plantImportErrors";
+import { assetIdSuggestions, hasDistinctIdentifiers, primaryIdentifier } from "./plantIdentifiers";
 import {
   MAINTENANCE_APP_URL,
   OPEN_APP_LABEL,
@@ -2533,6 +2534,7 @@ function PlantManagementPage() {
   const [newSerialNumber, setNewSerialNumber] = useState("");
   const [newMachineReg, setNewMachineReg] = useState("");
   const [newMachineIdentifier, setNewMachineIdentifier] = useState("");
+  const [newAssetIdSource, setNewAssetIdSource] = useState("");
   const [newSupplier, setNewSupplier] = useState("");
   const [newPlantType, setNewPlantType] = useState("");
   const [newSelectedDivisionIds, setNewSelectedDivisionIds] = useState([]);
@@ -2561,6 +2563,30 @@ function PlantManagementPage() {
       return "An Asset ID with the same spelling, ignoring case and surrounding whitespace, already exists.";
     }
     return plantImportErrorMessage(error, "save the plant item");
+  }
+
+  async function checkNewAssetId(assetCode) {
+    const { data, error } = await withAuthRetry(() => supabase.rpc("preview_plant_import", {
+      p_rows: [{ row_number: 2, asset_code: assetCode, description: "", serial_number: "", machine_reg: "", divisions: "" }],
+      p_include_candidates: false,
+    }));
+    if (error) throw error;
+    if (!Array.isArray(data) || data.length !== 1 || typeof data[0].existing !== "boolean") {
+      throw new Error("Invalid Asset ID availability response.");
+    }
+    if (data[0].existing) throw new PlantImportValidationError("That Asset ID is already in use. Choose another Asset ID.");
+  }
+
+  async function selectNewAssetId(value) {
+    if (!value) return;
+    setLoading(true);
+    setMessage("");
+    try {
+      await checkNewAssetId(value);
+      setNewAssetCode(value);
+    } catch (error) {
+      setMessage(plantImportErrorMessage(error, "check the Asset ID"));
+    } finally { setLoading(false); }
   }
 
   async function loadPlantData() {
@@ -2787,6 +2813,7 @@ function PlantManagementPage() {
     setLoading(true);
     setMessage("");
     try {
+      await checkNewAssetId(assetCode);
       const divisionIdsForInsert = await resolveDivisionIdsForSave({
         selectedDivisionIds: newSelectedDivisionIds,
         includeOther: includeOtherDivision,
@@ -2869,6 +2896,7 @@ function PlantManagementPage() {
       setNewSerialNumber("");
       setNewMachineReg("");
       setNewMachineIdentifier("");
+      setNewAssetIdSource("");
       setNewSupplier("");
       setNewPlantType("");
       setNewSelectedDivisionIds([]);
@@ -2942,6 +2970,9 @@ function PlantManagementPage() {
     setSavingAssetId(assetRow.id);
     setMessage("");
     try {
+      if (assetCode.toLowerCase() !== String(assetRow.asset_code || "").trim().toLowerCase()) {
+        await checkNewAssetId(assetCode);
+      }
       const divisionIdsForUpdate = await resolveDivisionIdsForSave({
         selectedDivisionIds: editSelectedDivisionIds,
         includeOther: editIncludeOtherDivision,
@@ -3099,20 +3130,6 @@ function PlantManagementPage() {
             onChange={(e) => setNewDisplayName(e.target.value)}
             style={{ padding: 10, borderRadius: 6, border: "1px solid #ddd" }}
           />
-          <input
-            type="text"
-            placeholder="Serial number (optional)"
-            value={newSerialNumber}
-            onChange={(e) => setNewSerialNumber(e.target.value)}
-            style={{ padding: 10, borderRadius: 6, border: "1px solid #ddd" }}
-          />
-          <input
-            type="text"
-            placeholder="Machine reg (optional)"
-            value={newMachineReg}
-            onChange={(e) => setNewMachineReg(e.target.value)}
-            style={{ padding: 10, borderRadius: 6, border: "1px solid #ddd" }}
-          />
           <input type="text" placeholder="Machine Reg / Serial Number (optional)" value={newMachineIdentifier}
             onChange={(e) => setNewMachineIdentifier(e.target.value)} style={{ padding: 10, borderRadius: 6, border: "1px solid #ddd" }} />
           <input type="text" list="plant-suppliers" placeholder="Supplier (optional)" value={newSupplier}
@@ -3136,6 +3153,22 @@ function PlantManagementPage() {
             Add
           </button>
         </div>
+        <details style={{ marginTop: 10 }}><summary>Additional identifiers</summary>
+          <label>Machine registration <input value={newMachineReg} onChange={(e) => setNewMachineReg(e.target.value)} /></label>{" "}
+          <label>Serial number <input value={newSerialNumber} onChange={(e) => setNewSerialNumber(e.target.value)} /></label>
+        </details>
+        {!newAssetCode && (() => {
+          const suggestions = assetIdSuggestions({ machine_identifier: newMachineIdentifier, machine_reg: newMachineReg, serial_number: newSerialNumber });
+          const selected = suggestions.find((item) => item.field === newAssetIdSource) || suggestions[0];
+          return selected && <div style={{ marginTop: 10 }}>
+            <label>Use an existing identifier as the Asset ID{" "}
+              <select value={selected.field} onChange={(e) => setNewAssetIdSource(e.target.value)}>
+                {suggestions.map((item) => <option key={item.field} value={item.field}>{item.label}: {item.value}</option>)}
+              </select>
+            </label>{" "}
+            <button type="button" disabled={loading} onClick={() => selectNewAssetId(selected.value)}>Check and use Asset ID</button>
+          </div>;
+        })()}
         <div
           style={{
             marginTop: 10,
@@ -3225,8 +3258,6 @@ function PlantManagementPage() {
             <tr style={{ backgroundColor: "#f9fafb" }}>
               <th style={{ textAlign: "left", padding: 10 }}>Asset ID</th>
               <th style={{ textAlign: "left", padding: 10 }}>Plant Description</th>
-              <th style={{ textAlign: "left", padding: 10 }}>Serial Number</th>
-              <th style={{ textAlign: "left", padding: 10 }}>Machine Reg</th>
               <th style={{ textAlign: "left", padding: 10 }}>Machine Reg / Serial Number</th>
               <th style={{ textAlign: "left", padding: 10 }}>Supplier</th>
               <th style={{ textAlign: "left", padding: 10 }}>Plant Type</th>
@@ -3238,6 +3269,9 @@ function PlantManagementPage() {
             {filteredAssets.map((assetRow) => {
               const isEditing = editingAssetId === assetRow.id;
               const isSaving = savingAssetId === assetRow.id;
+              const primary = primaryIdentifier(assetRow);
+              const identifierValues = { machine_identifier: editMachineIdentifier, machine_reg: editMachineReg, serial_number: editSerialNumber };
+              const identifierSetters = { machine_identifier: setEditMachineIdentifier, machine_reg: setEditMachineReg, serial_number: setEditSerialNumber };
               return (
                 <tr key={assetRow.id} style={{ borderTop: "1px solid #f1f5f9" }}>
                   <td style={{ padding: 10 }}>
@@ -3265,32 +3299,19 @@ function PlantManagementPage() {
                     )}
                   </td>
                   <td style={{ padding: 10 }}>
-                    {isEditing ? (
-                      <input
-                        type="text"
-                        value={editSerialNumber}
-                        onChange={(e) => setEditSerialNumber(e.target.value)}
-                        style={{ width: "100%", padding: 8, borderRadius: 6, border: "1px solid #ddd" }}
-                      />
-                    ) : (
-                      assetRow.serial_number || "-"
-                    )}
-                  </td>
-                  <td style={{ padding: 10 }}>
-                    {isEditing ? (
-                      <input
-                        type="text"
-                        value={editMachineReg}
-                        onChange={(e) => setEditMachineReg(e.target.value)}
-                        style={{ width: "100%", padding: 8, borderRadius: 6, border: "1px solid #ddd" }}
-                      />
-                    ) : (
-                      assetRow.machine_reg || "-"
-                    )}
-                  </td>
-                  <td style={{ padding: 10 }}>
-                    {isEditing ? <input aria-label="Edit Machine Reg / Serial Number" value={editMachineIdentifier}
-                      onChange={(e) => setEditMachineIdentifier(e.target.value)} /> : assetRow.machine_identifier || "-"}
+                    {isEditing ? <input aria-label="Edit Machine Reg / Serial Number" value={identifierValues[primary.field]}
+                      onChange={(e) => identifierSetters[primary.field](e.target.value)} /> : primary.value || "-"}
+                    {isEditing && primary.field !== "machine_identifier" && <div>
+                      Saved as {primary.field === "machine_reg" ? "machine registration" : "serial number"}.
+                    </div>}
+                    {(isEditing || hasDistinctIdentifiers(assetRow)) && <details>
+                      <summary>Additional identifiers</summary>
+                      {[["machine_identifier", "Combined identifier"], ["machine_reg", "Machine registration"], ["serial_number", "Serial number"]]
+                        .filter(([field]) => field !== primary.field)
+                        .map(([field, label]) => isEditing
+                          ? <label key={field}>{label} <input value={identifierValues[field]} onChange={(e) => identifierSetters[field](e.target.value)} /></label>
+                          : assetRow[field] && <div key={field}>{label}: {assetRow[field]}</div>)}
+                    </details>}
                   </td>
                   <td style={{ padding: 10 }}>
                     {isEditing ? <input aria-label="Edit supplier" list="plant-suppliers" value={editSupplier} onChange={(e) => setEditSupplier(e.target.value)} /> : assetRow.supplier || "-"}
