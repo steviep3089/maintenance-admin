@@ -234,7 +234,10 @@ until separately approved.
 Persistent import mappings require `20261221_plant_import_mappings.sql` after
 the duplicate-refinement migration and before deploying the portal. The
 confirmation wrapper saves explicitly selected mappings atomically with the
-confirmed import; previews never write mappings. Only administrators can read
+confirmed import, including reviews with no selected machinery. Approved
+non-exact links are remembered by default unless the administrator chooses
+"Apply to this upload only"; previews and cancelled reviews never write
+mappings. Only administrators can read
 or manage mappings, and management changes are recorded separately. Existing
 exact catalogue names take precedence. Saved targets that are missing or
 ambiguous must be reviewed. The current catalogues have no active-status flag.
@@ -247,6 +250,18 @@ Rehearse the migration and adjacent rollback before a separately authorised
 release. Rollback requires the previous portal first and retains mapping data,
 events and history. Reapplying after rollback requires a reviewed forward
 script because those tables are intentionally retained.
+
+The prepared `20261222_plant_import_mapping_reapproval.sql` additionally permits
+an explicitly approved replacement of a saved mapping in the same transaction
+as confirmation. It checks the previously observed target and update time to
+reject stale changes. Mapping management performs the same check when an
+administrator chooses to create, amend or remove a mapping. The checked endpoint retains the
+existing administrator and maintenance-mode checks and writes the same audit
+events. Direct authenticated access to the unchecked management endpoint is
+revoked; existing browser tabs must reload after deployment to manage mappings.
+Before applying the adjacent rollback, resolve pending confirmations and return
+to the previous portal. The rollback restores the old management endpoint and
+retains mapping records, audit events and confirmed imports.
 
 The subsequent `20261218_remove_asset_id_generation.sql` removes the allocator
 RPC and its sequence without modifying existing records or historical reports.

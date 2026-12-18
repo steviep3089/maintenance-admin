@@ -6,7 +6,7 @@ import { confirmationErrorMessage, PlantImportValidationError, plantImportErrorM
 import { assetIdSuggestions, hasDistinctIdentifiers, primaryIdentifier, uniqueExistingIdentifierMatch } from "./plantIdentifiers";
 import { canAutomaticallyConsolidate, duplicateGroups, resolveDuplicateGroup } from "./plantDuplicateGroups";
 import PlantDuplicateResolution from "./PlantDuplicateResolution";
-import { contractingProfile, findSavedMapping, reconcileKey } from "./plantImportMappings";
+import { contractingProfile, findSavedMapping, mappingsForConfirmation, reconcileKey } from "./plantImportMappings";
 import PlantImportMappings from "./PlantImportMappings.jsx";
 import "./PlantBulkImport.css";
 
@@ -74,7 +74,7 @@ function createEntityPlan(register, mapping, entityLists, savedMappings) {
       targetName: savedAutomatic ? saved.target : suggested?.name || "",
       automaticMatch: automatic,
       savedMatch: savedAutomatic,
-      remember: false,
+      uploadOnly: false,
       reviewed: automatic,
       proposedName: name,
       suggestedName: suggested?.name || "",
@@ -300,9 +300,9 @@ function EntityReconciliation({ plan, options, onChange, onApply, onBack, disabl
         </select></label>
       </div>}
       {["suggested", "existing"].includes(current.entry.action) && !current.entry.automaticMatch && <label className="plant-import-check">
-        <input type="checkbox" checked={current.entry.remember === true} disabled={disabled}
-          onChange={(event) => onChange(current.kind, current.index, { remember: event.target.checked })} />
-        Remember this mapping for future imports
+        <input type="checkbox" checked={current.entry.uploadOnly === true} disabled={disabled}
+          onChange={(event) => onChange(current.kind, current.index, { uploadOnly: event.target.checked })} />
+        Apply to this upload only
       </label>}
       {current.entry.action === "create" && <div className="plant-import-create">
         <label>Edit name<input type="text" maxLength={200} value={current.entry.proposedName}
@@ -610,7 +610,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
       if (profilesResult.error) throw profilesResult.error;
       const profileId = await contractingProfile(supabase, profilesResult.data);
       const mappingsResult = await supabase.from("plant_import_mappings")
-        .select("profile_id,kind,source_key,source_name,target_name").eq("profile_id", profileId);
+        .select("profile_id,kind,source_key,source_name,target_name,updated_at").eq("profile_id", profileId);
       if (mappingsResult.error) throw mappingsResult.error;
       if (!Array.isArray(mappingsResult.data)) throw new Error("Invalid saved mappings response");
       setSavedMappings(mappingsResult.data);
@@ -1062,7 +1062,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
         if (entryIndex !== index) return entry;
         const changed = ["action", "targetName", "proposedName", "similarMatchesReviewed"]
           .some((key) => key in update && update[key] !== entry[key]);
-        return { ...entry, ...update, ...(changed ? { automaticMatch: false, savedMatch: false, remember: false } : {}) };
+        return { ...entry, ...update, ...(changed ? { automaticMatch: false, savedMatch: false } : {}) };
       }),
     }));
   }
@@ -1189,9 +1189,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
         rows: requestRows,
         duplicateAudit,
         mappingProfile: profile,
-        rememberedMappings: Object.entries(entityPlan).flatMap(([kind, entries]) => entries
-          .filter((entry) => entry.remember && entry.reviewed && ["suggested", "existing"].includes(entry.action))
-          .map((entry) => ({ kind, source: entry.source, target: entry.targetName }))),
+        rememberedMappings: mappingsForConfirmation(entityPlan, savedMappings),
       };
       const { data: identity, error: identityError } = await supabase.auth.getUser();
       if (identityError) throw identityError;
@@ -1227,6 +1225,10 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
       let resultMessage = cleanupFailed
         ? `Import completed, but the saved retry could not be cleared. Check import history and contact your system administrator. Import reference: ${request.reference}.`
         : `Reviewed ${data.length} row(s). The report is saved in import history.`;
+      if (Array.isArray(request.rememberedMappings)) {
+        const count = request.rememberedMappings.length;
+        resultMessage += ` ${count} ${count === 1 ? "mapping" : "mappings"} saved.`;
+      }
       try { await onImported(); }
       catch { resultMessage += " The plant list could not be refreshed. Reload the page; if the problem continues, contact your system administrator."; }
       try { await loadMappings(); }
@@ -1238,6 +1240,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
   }
 
   const selected = preview?.filter((row) => !excluded(row) && decisions[row.row_number]?.enabled && !decisions[row.row_number]?.excluded) || [];
+  const mappingsToSave = mappingsForConfirmation(entityPlan, savedMappings);
   const sourceByNumber = new Map(rows.map((row) => [row.row_number, row]));
   const groupedNumericIds = uncertainAssetIds(rows);
   const convertedIdentifiers = register ? convertedNumericIdentifiers(register, mapping, rows) : [];
@@ -1396,6 +1399,9 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
           {stage === 5 && <><p className="plant-import-eyebrow">STEP 4 OF 4</p><h4>Confirm import</h4>
           <section aria-label="Final reconciliation summary" className="plant-import-confirm">
             <h5 style={{ marginTop: 0 }}>Final confirmation summary</h5>
+            {preview.length > 0 && summary.unchanged === preview.length && selected.length === 0 &&
+              <p>All {preview.length} machinery {preview.length === 1 ? "record is" : "records are"} up to date.{" "}
+                {mappingsToSave.length} {mappingsToSave.length === 1 ? "mapping" : "mappings"} will be saved.</p>}
             <div className="plant-import-summary-grid">
               {[["New machinery", summary.created], ["Existing machinery updated", summary.updated],
                 ["New regions", uniqueProposed.filter((item) => item.kind === "regions").length],
@@ -1421,7 +1427,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
             {uniqueProposed.some((item) => item.kind === "regions") && <p>New divisions do not automatically receive notification administrators; assign them separately if alerts are required.</p>}
           </section>
           <div className="plant-import-footer"><button type="button" className="plant-btn plant-btn-secondary" disabled={busy} onClick={() => setStage(4)}>Back to machinery</button>
-            <button type="button" className="plant-btn plant-btn-primary" disabled={busy || (!pending && (unresolvedGroups.length > 0 || selected.some((row) => issueNumbers.has(row.row_number))))} onClick={confirmImport}>{pending ? "Retry same confirmation" : `Confirm review (${selected.length} selected)`}</button></div></>}
+            <button type="button" className="plant-btn plant-btn-primary" disabled={busy || (!pending && (unresolvedGroups.length > 0 || selected.some((row) => issueNumbers.has(row.row_number))))} onClick={confirmImport}>{pending ? "Retry same confirmation" : selected.length ? `Confirm review (${selected.length} selected)` : mappingsToSave.length ? "Save mappings" : "Complete review"}</button></div></>}
           {stage === 4 && <><h5 className="plant-import-issues-heading">Outstanding actions</h5>
           <PlantDuplicateResolution groups={groups} resolutions={groupResolutions} disabled={locked} rawRows={rawRows} suppliers={suppliers} plantTypes={plantTypes}
             onApply={applyDuplicateDecision}

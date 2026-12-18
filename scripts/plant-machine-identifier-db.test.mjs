@@ -908,6 +908,123 @@ test("format-only automatic consolidation retains source audit and rejects mater
   } finally { await db.close(); }
 });
 
+test("mapping-only confirmation saves approved decisions without changing machinery", async () => {
+  const db = await setup();
+  try {
+    await db.exec("reset role; set role plant_deployer");
+    for (const name of ["20261218_remove_asset_id_generation.sql", "20261219_plant_duplicate_selection.sql",
+      "20261220_plant_duplicate_refinement.sql", "20261221_plant_import_mappings.sql"]) {
+      await db.exec(await readFile(new URL(`../supabase/sql/plant-import/${name}`, import.meta.url), "utf8"));
+    }
+    await db.exec(`reset role; set role authenticated; set request.jwt.claim.sub = '${admin}';`);
+    const profile = (await db.query("select public.create_plant_import_mapping_profile('Contracting') as id")).rows[0].id;
+    const mapping = { kind: "regions", source: "North East", target: "North" };
+    const reconciliation = { regions: [{ source: "North East", affected_rows: 1, action: "link",
+      target_name: "North", new_name: null, suggested_name: "North", suggestion_reason: "Approved",
+      similar_matches: [], similar_matches_reviewed: false, applied: false }], suppliers: [], plant_types: [] };
+    const before = (await db.query("select to_jsonb(p) as asset from public.plant_assets p where asset_code='AUTO-000001'")).rows[0].asset;
+    const source = row("AUTO-000001");
+    const checked = (await preview(db, [source]))[0];
+    const rows = [{ ...source, action: "exclude", expected: checked.existing_asset }];
+    const reference = randomUUID();
+    const result = await db.query("select public.confirm_plant_import_with_mappings($1,$2::jsonb,$3::jsonb,$4::jsonb,$5::jsonb,$6::uuid) as result",
+      [reference, JSON.stringify(rows), JSON.stringify(reconciliation), "[]", JSON.stringify([mapping]), profile]);
+    assert.equal(result.rows[0].result.length, 1);
+    assert.equal((await db.query("select count(*)::int as n from public.plant_import_mappings where profile_id=$1", [profile])).rows[0].n, 1);
+    assert.deepEqual((await db.query("select to_jsonb(p) as asset from public.plant_assets p where asset_code='AUTO-000001'")).rows[0].asset, before);
+  } finally { await db.close(); }
+});
+
+test("reapproved mapping is saved atomically with stale-write protection and preserves rollback", async () => {
+  const db = await setup();
+  try {
+    await db.exec("reset role; set role plant_deployer");
+    for (const name of ["20261218_remove_asset_id_generation.sql", "20261219_plant_duplicate_selection.sql",
+      "20261220_plant_duplicate_refinement.sql", "20261221_plant_import_mappings.sql"]) {
+      await db.exec(await readFile(new URL(`../supabase/sql/plant-import/${name}`, import.meta.url), "utf8"));
+    }
+    const functionInfo = () => db.query(`select prosrc,proacl::text,proowner from pg_proc
+      where oid='public.save_confirmed_plant_import_mappings(uuid,uuid,jsonb)'::regprocedure`);
+    const original = (await functionInfo()).rows[0];
+    await db.exec(await readFile(new URL("../supabase/sql/plant-import/20261222_plant_import_mapping_reapproval.sql", import.meta.url), "utf8"));
+    const updated = (await functionInfo()).rows[0];
+    assert.equal(updated.proacl, original.proacl);
+    assert.equal(updated.proowner, original.proowner);
+    await db.exec(`reset role; set role authenticated; set request.jwt.claim.sub = '${admin}';`);
+    const profile = (await db.query("select public.create_plant_import_mapping_profile('Contracting') as id")).rows[0].id;
+    await db.query("insert into public.divisions(name) values ('South')");
+    await db.query("select public.manage_plant_import_mapping_checked($1,'regions','North East','North',null,null)", [profile]);
+    const snapshot = (await db.query("select updated_at::text as updated_at from public.plant_import_mappings where profile_id=$1", [profile])).rows[0].updated_at;
+    const source = row("AUTO-000001");
+    const checked = (await preview(db, [source]))[0];
+    const rows = [{ ...source, action: "exclude", expected: checked.existing_asset }];
+    const assetBefore = (await db.query("select to_jsonb(p) as asset from public.plant_assets p where asset_code='AUTO-000001'")).rows[0].asset;
+    const plan = (target) => ({ regions: [{ source: "North East", affected_rows: 1, action: "link",
+      target_name: target, new_name: null, suggested_name: target, suggestion_reason: "Approved",
+      similar_matches: [], similar_matches_reviewed: false, applied: false }], suppliers: [], plant_types: [] });
+    const submit = (reference, target, expected) => db.query(
+      "select public.confirm_plant_import_with_mappings($1,$2::jsonb,$3::jsonb,$4::jsonb,$5::jsonb,$6::uuid) as result",
+      [reference, JSON.stringify(rows), JSON.stringify(plan(target)), "[]",
+        JSON.stringify([{ kind: "regions", source: "North East", target, expected_target: expected, expected_updated_at: snapshot }]), profile]);
+    const reference = randomUUID();
+    const result = (await submit(reference, "South", "North")).rows[0].result;
+    assert.deepEqual((await submit(reference, "South", "North")).rows[0].result, result);
+    assert.equal((await db.query("select target_name from public.plant_import_mappings where profile_id=$1", [profile])).rows[0].target_name, "South");
+    const events = (await db.query("select previous_target,target_name from public.plant_import_mapping_events order by id")).rows;
+    assert.deepEqual(events.at(-1), { previous_target: "North", target_name: "South" });
+    const historyCount = (await db.query("select count(*)::int as n from public.plant_import_history")).rows[0].n;
+    await assert.rejects(submit(randomUUID(), "North", "North"), /saved mapping changed/i);
+    assert.equal((await db.query("select count(*)::int as n from public.plant_import_history")).rows[0].n, historyCount);
+    assert.deepEqual((await db.query("select to_jsonb(p) as asset from public.plant_assets p where asset_code='AUTO-000001'")).rows[0].asset, assetBefore);
+    await db.exec("reset role; set role plant_deployer");
+    await db.exec(await readFile(new URL("../supabase/sql/plant-import/20261222_plant_import_mapping_reapproval_rollback.sql", import.meta.url), "utf8"));
+    assert.deepEqual((await functionInfo()).rows[0], original);
+    assert.equal((await db.query("select count(*)::int as n from public.plant_import_mapping_events")).rows[0].n, 2);
+    assert.equal((await db.query("select target_name from public.plant_import_mappings where profile_id=$1", [profile])).rows[0].target_name, "South");
+  } finally { await db.close(); }
+});
+
+test("mapping management rejects stale create, amendment and removal and restores legacy access on rollback", async () => {
+  const db = await setup();
+  try {
+    await db.exec("reset role; set role plant_deployer");
+    for (const name of ["20261218_remove_asset_id_generation.sql", "20261219_plant_duplicate_selection.sql",
+      "20261220_plant_duplicate_refinement.sql", "20261221_plant_import_mappings.sql",
+      "20261222_plant_import_mapping_reapproval.sql"]) {
+      await db.exec(await readFile(new URL(`../supabase/sql/plant-import/${name}`, import.meta.url), "utf8"));
+    }
+    await db.exec(`reset role; set role authenticated; set request.jwt.claim.sub = '${admin}';`);
+    const profile = (await db.query("select public.create_plant_import_mapping_profile('Contracting') as id")).rows[0].id;
+    await db.query("insert into public.divisions(name) values ('South')");
+    const save = (target, expected, version) => db.query(
+      "select public.manage_plant_import_mapping_checked($1,'regions','North East',$2,$3,$4)", [profile, target, expected, version]);
+    const version = async () => (await db.query("select updated_at::text as v from public.plant_import_mappings where profile_id=$1", [profile])).rows[0].v;
+    await save("North", null, null);
+    const first = await version();
+    await assert.rejects(save("South", null, null), /saved mapping changed/i);
+    await save("South", "North", first);
+    const second = await version();
+    await assert.rejects(save("North", "North", first), /saved mapping changed/i);
+    await assert.rejects(save(null, "North", first), /saved mapping changed/i);
+    await save("North", "South", second);
+    await assert.rejects(save("South", "North", first), /saved mapping changed/i);
+    const third = await version();
+    await assert.rejects(db.query("select public.manage_plant_import_mapping($1,'regions','North East','North')", [profile]), /permission denied/i);
+    assert.equal((await db.query("select target_name from public.plant_import_mappings where profile_id=$1", [profile])).rows[0].target_name, "North");
+    assert.equal((await db.query("select count(*)::int as n from public.plant_import_mapping_events")).rows[0].n, 3);
+    await db.exec(`set request.jwt.claim.sub = '${user}';`);
+    await assert.rejects(save("South", "North", third), /not authorised/i);
+    await db.exec(`set request.jwt.claim.sub = '${admin}';`);
+    await save(null, "North", third);
+    assert.equal((await db.query("select count(*)::int as n from public.plant_import_mappings")).rows[0].n, 0);
+    await db.exec("reset role; set role plant_deployer");
+    await db.exec(await readFile(new URL("../supabase/sql/plant-import/20261222_plant_import_mapping_reapproval_rollback.sql", import.meta.url), "utf8"));
+    await db.exec(`reset role; set role authenticated; set request.jwt.claim.sub = '${admin}';`);
+    await db.query("select public.manage_plant_import_mapping($1,'regions','North East','North')", [profile]);
+    assert.equal((await db.query("select count(*)::int as n from public.plant_import_mapping_events")).rows[0].n, 5);
+  } finally { await db.close(); }
+});
+
 test("saved mappings are approved only after confirmation and honour exact-name precedence", async () => {
   const db = await setup();
   try {

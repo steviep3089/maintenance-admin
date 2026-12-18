@@ -28,6 +28,19 @@ export function reconcileKey(kind, value) {
   return String(value || "").trim().replace(/\s+/g, " ").toLowerCase();
 }
 
+export function mappingsForConfirmation(plan, savedMappings) {
+  return Object.entries(plan).flatMap(([kind, entries]) => entries.flatMap((entry) => {
+    if (!entry.reviewed || entry.automaticMatch || entry.uploadOnly ||
+      !["suggested", "existing"].includes(entry.action)) return [];
+    const saved = savedMappings.find((item) => item.kind === kind && item.source_key === reconcileKey(kind, entry.source));
+    if (saved && saved.target_name === entry.targetName) return [];
+    return [{
+      kind, source: entry.source, target: entry.targetName,
+      ...(saved ? { expected_target: saved.target_name, expected_updated_at: saved.updated_at } : {}),
+    }];
+  }));
+}
+
 export function findSavedMapping(kind, source, options, mappings) {
   const saved = mappings.filter((item) => item.kind === kind && item.source_key === reconcileKey(kind, source));
   if (!saved.length) return { status: "none" };

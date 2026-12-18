@@ -1,6 +1,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { contractingProfile, findSavedMapping, reconcileKey } from "../src/plantImportMappings.js";
+import { contractingProfile, findSavedMapping, mappingsForConfirmation, reconcileKey } from "../src/plantImportMappings.js";
+
+test("only explicitly approved mappings are saved, unless restricted to this upload", () => {
+  const entry = { source: "North East", action: "suggested", targetName: "North", reviewed: true, automaticMatch: false };
+  const plan = { regions: [
+    entry,
+    { ...entry, source: "North West", uploadOnly: true },
+    { ...entry, source: "South East", reviewed: false },
+    { ...entry, source: "South West", action: "defer" },
+    { ...entry, source: "North", automaticMatch: true },
+  ], suppliers: [], plant_types: [] };
+  assert.deepEqual(mappingsForConfirmation(plan, []), [{ kind: "regions", source: "North East", target: "North" }]);
+  const saved = [{ kind: "regions", source_key: "north east", target_name: "South", updated_at: "2026-01-01T00:00:00Z" }];
+  assert.deepEqual(mappingsForConfirmation(plan, saved), [{ kind: "regions", source: "North East", target: "North",
+    expected_target: "South", expected_updated_at: "2026-01-01T00:00:00Z" }]);
+  assert.deepEqual(mappingsForConfirmation(plan, [{ ...saved[0], target_name: "North" }]), []);
+});
 
 test("Contracting profile is reused or created through the authorised RPC", async () => {
   const calls = [];
