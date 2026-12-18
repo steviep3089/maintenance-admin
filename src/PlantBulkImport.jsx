@@ -345,15 +345,14 @@ function ReviewInputErrors({ source, disabled, onReview }) {
   </details>;
 }
 
-function MissingAssetId({ row, source, disabled, onSave, onGenerate, onExclude }) {
+function MissingAssetId({ row, source, disabled, onSave, onExclude }) {
   const [value, setValue] = useState("");
   return <div className="plant-import-missing">
     <strong>Excel row {row.row_number}</strong>
-    <p>Enter an Asset ID, generate one, or exclude this record.</p>
+    <p>Enter an Asset ID from your records, or exclude this record.</p>
     <p>{row.description || "(No description)"} · {row.supplier || "No supplier"} · {row.plant_type || "No plant type"} · {row.division_names.join(", ") || "No division"} · {source.machine_identifier || source.machine_reg || source.serial_number || "No machine identifier"}</p>
     <label>Asset ID <input value={value} disabled={disabled} onChange={(event) => setValue(event.target.value)} /></label>{" "}
     <button type="button" className="plant-btn plant-btn-secondary" disabled={disabled || !value.trim()} onClick={() => onSave(value)}>Use Asset ID</button>{" "}
-    <button type="button" className="plant-btn plant-btn-secondary" disabled={disabled} onClick={onGenerate}>Generate Asset ID</button>{" "}
     <button type="button" className="plant-btn plant-btn-secondary" disabled={disabled} onClick={onExclude}>Exclude this record</button>
   </div>;
 }
@@ -832,28 +831,6 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
     } finally { setBusy(false); }
   }
 
-  async function generateAssetIds(rowNumbers) {
-    if (!rowNumbers.length) return;
-    setBusy(true);
-    setMessage("");
-    try {
-      const { data, error } = await supabase.rpc("allocate_plant_asset_ids", { p_count: rowNumbers.length });
-      if (error) throw error;
-      if (!Array.isArray(data) || data.length !== rowNumbers.length ||
-        data.some((value) => typeof value !== "string" || !/^AUTO-\d{6,}$/.test(value)) || new Set(data).size !== data.length) {
-        throw new Error("Invalid generated Asset ID response");
-      }
-      const generated = new Map(rowNumbers.map((number, index) => [number, data[index]]));
-      await preparePreview(rows.map((row) => generated.has(row.row_number) ? {
-        ...row, asset_code: generated.get(row.row_number), asset_id_generated: true,
-        input_errors: (row.input_errors || []).filter((error) => error.field !== "asset_code"),
-      } : row));
-      setMessage("Review the proposed Asset IDs before confirming the import.");
-    } catch (error) {
-      setMessage(plantImportErrorMessage(error, "generate Asset IDs"));
-    } finally { setBusy(false); }
-  }
-
   function changeEntityDecision(kind, index, update) {
     setEntityPlan((previous) => ({
       ...previous,
@@ -1113,7 +1090,6 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
             <h5 style={{ marginTop: 0 }}>Final confirmation summary</h5>
             <div className="plant-import-summary-grid">
               {[["New machinery", summary.created], ["Existing machinery updated", summary.updated],
-                ["Automatically generated Asset IDs", selected.filter((row) => sourceByNumber.get(row.row_number)?.asset_id_generated).length],
                 ["New regions", uniqueProposed.filter((item) => item.kind === "regions").length],
                 ["New suppliers", uniqueProposed.filter((item) => item.kind === "suppliers").length],
                 ["New plant types", uniqueProposed.filter((item) => item.kind === "plant_types").length],
@@ -1146,10 +1122,8 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
           </details>
           <details className="plant-issue-group" open={issues.missing.length > 0}>
             <summary>Missing Asset IDs ({issues.missing.length}) <StatusBadge status={issues.missing.length ? "Error" : "Ready"} /></summary>
-            {issues.missing.length > 1 && <button type="button" className="plant-btn plant-btn-secondary" disabled={locked}
-              onClick={() => generateAssetIds(issues.missing.map((row) => row.row_number))}>Generate all missing Asset IDs</button>}
             {issues.missing.map((row) => <MissingAssetId key={row.row_number} row={row} source={sourceByNumber.get(row.row_number)} disabled={locked}
-              onSave={(value) => setAssetId(row.row_number, value)} onGenerate={() => generateAssetIds([row.row_number])}
+              onSave={(value) => setAssetId(row.row_number, value)}
               onExclude={() => setDecision(row.row_number, { enabled: false, excluded: true })} />)}
             {!issues.missing.length && <p>None outstanding.</p>}
           </details>
@@ -1251,7 +1225,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
             <button type="button" className="plant-btn plant-btn-primary" disabled={busy} onClick={() => {
               const invalid = preview.find((row) => hasInvalidEdit(row, decisions[row.row_number]));
               if (issues.missing.length) {
-                setMessage("Enter, generate or exclude each missing Asset ID before continuing.");
+                setMessage("Enter or exclude each missing Asset ID before continuing.");
               } else if (invalid) {
                 setMessage("A populated field cannot be replaced with a blank value. Retain it or enter a replacement.");
                 reviewRow(invalid.row_number);
