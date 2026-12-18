@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import ExcelJS from "exceljs-hardened";
 import { PGlite } from "@electric-sql/pglite";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
-import { applyMachineValueDecisions, columnSamples, groupedMachineValueRows, groupedNumericAssetIds, mappedValueGroups, normalizePlantTypeName, makePlantTemplate, readPlantWorkbook, readPlantRegister, mapPlantRegister, regionValues, makeErrorReport, makeReconciliationReport, makeReconciliationWorkbook, summarizeReconciliation } from "../src/plantImportWorkbook.js";
+import { columnSamples, convertedNumericIdentifiers, mappedValueGroups, normalizePlantTypeName, makePlantTemplate, readPlantWorkbook, readPlantRegister, mapPlantRegister, regionValues, makeErrorReport, makeReconciliationReport, makeReconciliationWorkbook, summarizeReconciliation } from "../src/plantImportWorkbook.js";
 import { confirmationSummary, exclusionReasons, machineryIssues, machineryStatus } from "../src/plantImportReview.js";
 import { confirmationErrorMessage, PlantImportValidationError, plantImportErrorMessage } from "../src/plantImportErrors.js";
 
@@ -47,7 +47,7 @@ test("machinery review separates issue items from affected records and counts se
   const preview = [
     row(2), row(3, { existing: true, existing_asset: existing, supplier: "Internal", division_names: ["North", "South"] }),
     row(4, { existing: true, existing_asset: existing, description: "Roller" }),
-    row(5, { errors: ["Asset ID is required", "Machine Reg value may be a serial number; review its destination."], asset_code: "" }),
+    row(5, { errors: ["Asset ID is required"], asset_code: "" }),
     row(6, { duplicate: true }), row(7, { potential_matches: [{ asset_code: "OLD" }] }),
     row(8, { existing: true, existing_asset: existing, supplier: "INTERNAL" }),
   ];
@@ -56,24 +56,42 @@ test("machinery review separates issue items from affected records and counts se
   choices[7].enabled = false;
   choices[8].fields.supplier = { action: "edit", value: " internal " };
   const rows = preview.map((item) => ({ row_number: item.row_number, asset_code: item.asset_code }));
-  rows[3].input_errors = [{ field: "machine_reg", message: "Machine Reg value may be a serial number; review its destination." }];
-  const issues = machineryIssues(preview, rows, [], [rows[3]], choices);
-  assert.equal(issues.serial.length, 1);
+  const issues = machineryIssues(preview, rows, [], choices);
   assert.equal(issues.missing.length, 1);
   assert.equal(issues.duplicates.length, 2);
   assert.equal(issues.other.length, 0);
   assert.equal(new Set(Object.values(issues).flat().map((item) => item.row_number)).size, 3);
   assert.deepEqual(confirmationSummary(preview, choices, { suppliers: [{ name: "Internal" }], plantTypes: [] }),
     { created: 1, updated: 1, unchanged: 2, excluded: 3, divisions: 1 });
-  assert.equal(machineryStatus(preview[5], choices[7]), "Needs review");
+  assert.equal(machineryStatus(preview[5], choices[7]), "Requires review");
   assert.match(exclusionReasons(preview[4], choices[6]).join(" "), /Duplicate/);
   assert.match(exclusionReasons(preview[5], choices[7]).join(" "), /Possible matching/);
   const warning = row(9, { warnings: ["Potential duplicate serial number"] });
   const warningDecision = { 9: { enabled: true, add_divisions: false, fields: fieldChoices() } };
-  assert.equal(machineryIssues([warning], [{ row_number: 9, asset_code: "A9" }], [], [], warningDecision).duplicates.length, 1);
-  assert.equal(machineryStatus(warning, warningDecision[9]), "Needs review");
-  assert.equal(machineryIssues([warning], [{ row_number: 9, asset_code: "A9" }], [], [], warningDecision, { 9: true }).duplicates.length, 0);
+  assert.equal(machineryIssues([warning], [{ row_number: 9, asset_code: "A9" }], [], warningDecision).duplicates.length, 1);
+  assert.equal(machineryStatus(warning, warningDecision[9]), "Requires review");
+  assert.equal(machineryIssues([warning], [{ row_number: 9, asset_code: "A9" }], [], warningDecision, { 9: true }).duplicates.length, 0);
   assert.equal(machineryStatus(warning, warningDecision[9], true), "Ready");
+});
+
+test("excluded missing IDs do not count as outstanding and combined updates stay distinct", () => {
+  const missing = { row_number: 2, asset_code: "", errors: ["Asset ID is required"], warnings: [], duplicate: false,
+    existing: false, potential_matches: [], division_names: ["North"] };
+  const existing = { is_active: true, asset_code: "OLD", description: "Roller", serial_number: "SERIAL",
+    machine_reg: "REG", machine_identifier: "OLD-OTHER", division_names: ["North"] };
+  const update = { row_number: 3, asset_code: "OLD", errors: [], warnings: [], duplicate: false,
+    existing: true, existing_asset: existing, potential_matches: [], division_names: ["North"], machine_identifier: "NEW-OTHER" };
+  const decisions = {
+    2: { enabled: false, excluded: true },
+    3: { enabled: true, add_divisions: false, fields: { machine_identifier: { action: "accept" } } },
+  };
+  assert.equal(machineryStatus(missing, decisions[2]), "Skipped");
+  assert.equal(machineryIssues([missing], [{ row_number: 2, asset_code: "" }], [], decisions).missing.length, 0);
+  assert.match(exclusionReasons(missing, decisions[2]).join(" "), /Excluded by administrator/);
+  assert.equal(confirmationSummary([update], decisions, { suppliers: [], plantTypes: [] }).updated, 1);
+  const same = { ...update, description: "Roller", serial_number: "SERIAL", machine_reg: "REG", machine_identifier: "OLD-OTHER" };
+  assert.deepEqual(confirmationSummary([same], { 3: { enabled: false } }, { suppliers: [], plantTypes: [] }),
+    { created: 0, updated: 0, unchanged: 1, excluded: 0, divisions: 0 });
 });
 
 test("workbook archive globbing works with the patched minimatch override", async () => {
@@ -101,7 +119,7 @@ test("template round-trips text identifiers and never imports guide examples", a
   assert.deepEqual(workbook.worksheets.map((sheet) => sheet.name), ["Plant Import", "Guide"]);
   const sheet = workbook.getWorksheet("Plant Import");
   assert.equal(sheet.getRow(1).getCell(1).numFmt, "@");
-  for (let column = 1; column <= 7; column++) {
+  for (let column = 1; column <= 8; column++) {
     assert.match(sheet.getRow(1).getCell(column).note, /Mandatory|Optional/);
     assert.equal(sheet.getColumn(column).numFmt, "@");
   }
@@ -119,19 +137,20 @@ test("template round-trips text identifiers and never imports guide examples", a
   assert.equal(rows[0].divisions, "Midlands, North, South");
 });
 
-test("register mapping ignores gang data and requires explicit region and Machine choices", async () => {
+test("register mapping ignores gang data and treats Machine as an unclassified identifier", async () => {
   const workbook = new ExcelJS.Workbook();
   const sheet = workbook.addWorksheet("Register");
   sheet.addRow(["Asset ID", "Supplier", "Plant", "Plant Description", "Machine", "Region", "Gang", "", "Business", "Order Type"]);
   sheet.addRow(["CSS1003", "Internal", "Roller", "Roller", "0005729", "North West", "PRIVATE-GANG", "PRIVATE-UNNAMED", "PRIVATE-BUSINESS", "PRIVATE-ORDER"]);
   const register = await readPlantRegister(asFile(await workbook.xlsx.writeBuffer()));
   assert.equal(register.mapping.machine_reg, "");
+  assert.equal(register.mapping.machine_identifier, "5");
   assert.deepEqual(regionValues(register, register.mapping), ["North West"]);
   assert.deepEqual(columnSamples(register, "5"), ["0005729"]);
   assert.deepEqual(columnSamples(register, "7"), []);
   const unassigned = mapPlantRegister(register, register.mapping);
   assert.match(unassigned[0].input_errors[0].message, /Unmapped region/);
-  const mapping = { ...register.mapping, serial_number: "5" };
+  const mapping = { ...register.mapping, machine_identifier: "", serial_number: "5" };
   const rows = mapPlantRegister(register, mapping, { "North West": "North" });
   assert.deepEqual(mappedValueGroups(register, register.mapping, "divisions"), [{ name: "North West", count: 1 }]);
   assert.equal(rows[0].asset_code, "CSS1003");
@@ -142,7 +161,7 @@ test("register mapping ignores gang data and requires explicit region and Machin
   assert.doesNotMatch(JSON.stringify(rows), /PRIVATE/);
   assert.throws(() => mapPlantRegister(register, { ...mapping, description: "7" }), /Ignored or unknown/);
   assert.throws(() => mapPlantRegister(register, { ...mapping, description: "8" }), /Ignored or unknown/);
-  assert.throws(() => mapPlantRegister(register, { ...mapping, description: "5", serial_number: "" }), /Machine can only/);
+  assert.throws(() => mapPlantRegister(register, { ...mapping, description: "5", serial_number: "" }), /machinery identifier/);
   sheet.getCell("G2").value = { formula: "1+1", result: 2 };
   await assert.rejects(readPlantRegister(asFile(await workbook.xlsx.writeBuffer())), /formulas/);
 });
@@ -156,18 +175,19 @@ test("plant type aliases normalize only formatting variants", () => {
   assert.notEqual(normalizePlantTypeName("Surveying_Equipment"), normalizePlantTypeName("Other Plant"));
 });
 
-test("long machine registration values require registration-versus-serial review", async () => {
+test("unclassified machine values do not require registration-versus-serial review", async () => {
   const workbook = new ExcelJS.Workbook();
   const sheet = workbook.addWorksheet("Register");
   sheet.addRow(["Asset ID", "Machine Reg", "Divisions"]);
   sheet.addRow(["ASSET-1", "12345678", "North"]);
   const register = await readPlantRegister(asFile(await workbook.xlsx.writeBuffer()));
   const rows = mapPlantRegister(register, register.mapping);
-  assert.equal(rows[0].machine_reg, "12345678");
-  assert.match(rows[0].input_errors[0].message, /may be a serial number/);
+  assert.equal(rows[0].machine_identifier, "12345678");
+  assert.equal(rows[0].machine_reg, "");
+  assert.equal(rows[0].input_errors, undefined);
 });
 
-test("grouped machine review keeps unrelated errors and never overwrites a serial number", async () => {
+test("separately supplied registration and serial number remain distinct", async () => {
   const workbook = new ExcelJS.Workbook();
   const sheet = workbook.addWorksheet("Register");
   sheet.addRow(["Asset ID", "Machine Reg", "Serial Number", "Divisions"]);
@@ -176,14 +196,23 @@ test("grouped machine review keeps unrelated errors and never overwrites a seria
   sheet.addRow(["ASSET-3", "12345679", "EXISTING", "North"]);
   const register = await readPlantRegister(asFile(await workbook.xlsx.writeBuffer()));
   const rows = mapPlantRegister(register, register.mapping);
-  assert.equal(groupedMachineValueRows(rows).length, 3);
-  const reviewed = applyMachineValueDecisions(rows, { 2: "registration", 3: "serial" });
-  assert.equal(reviewed[0].machine_reg, "12345678");
-  assert.ok(reviewed[0].input_errors.some((error) => error.field === "asset_code"));
-  assert.equal(reviewed[1].machine_reg, "");
-  assert.equal(reviewed[1].serial_number, "SERIAL12345");
-  assert.equal(groupedMachineValueRows(reviewed).length, 1);
-  assert.throws(() => applyMachineValueDecisions(rows, { 4: "serial" }), /already has a serial/);
+  assert.equal(rows[0].machine_reg, "12345678");
+  assert.equal(rows[0].serial_number, "");
+  assert.equal(rows[2].machine_reg, "12345679");
+  assert.equal(rows[2].serial_number, "EXISTING");
+  assert.equal(rows[2].machine_identifier, "");
+});
+
+test("N/A identifiers require correction rather than being stored", async () => {
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet("Register");
+  sheet.addRow(["Asset ID", "Region", "Machine"]);
+  sheet.addRow(["A1", "North", "N/A"]);
+  sheet.addRow(["N/A", "North", "VALID"]);
+  const register = await readPlantRegister(asFile(await workbook.xlsx.writeBuffer()));
+  const rows = mapPlantRegister(register, register.mapping, { North: "North" });
+  assert.equal(rows[0].input_errors[0].field, "machine_identifier");
+  assert.equal(rows[1].input_errors[0].field, "asset_code");
 });
 
 test("blank and ignored-only rows do not count as machinery records", async () => {
@@ -306,11 +335,11 @@ test("numeric identifiers retain supported formatting and uncertain cells are fl
   sheet.getCell("C7").numFmt = "General";
   const rows = await readPlantWorkbook(asFile(await workbook.xlsx.writeBuffer()));
   assert.equal(rows[0].asset_code, "217076");
-  assert.equal(rows[0].input_errors[0].field, "asset_code");
+  assert.equal(rows[0].input_errors, undefined);
   assert.equal(rows[0].serial_number, "0005729");
   assert.equal(rows[1].asset_code, "1083.0912");
   assert.equal(rows[1].machine_reg, "123");
-  assert.equal(rows[1].input_errors[0].field, "machine_reg");
+  assert.equal(rows[1].input_errors, undefined);
   assert.equal(rows[2].asset_code, "1234567890123456");
   assert.equal(rows[2].input_errors[0].field, "asset_code");
   assert.equal(rows[3].asset_code, "800089 - 213940");
@@ -318,10 +347,10 @@ test("numeric identifiers retain supported formatting and uncertain cells are fl
   assert.equal(rows[4].asset_code, "CSS1003");
   assert.equal(rows[4].input_errors[0].field, "serial_number");
   assert.equal(rows[5].asset_code, "123456");
-  assert.deepEqual(rows[5].input_errors.map((issue) => issue.field), ["asset_code", "serial_number"]);
+  assert.deepEqual(rows[5].input_errors.map((issue) => issue.field), ["asset_code"]);
 });
 
-test("grouped numeric Asset ID acceptance excludes values beyond Excel precision", async () => {
+test("numeric conversion advisory excludes values beyond Excel precision", async () => {
   const workbook = new ExcelJS.Workbook();
   const sheet = workbook.addWorksheet("Register");
   sheet.addRow(["Asset ID", "Region"]);
@@ -330,10 +359,11 @@ test("grouped numeric Asset ID acceptance excludes values beyond Excel precision
   sheet.addRow([1234567890123456, "North"]);
   const register = await readPlantRegister(asFile(await workbook.xlsx.writeBuffer()));
   const rows = mapPlantRegister(register, register.mapping, { North: "North" });
-  assert.deepEqual(groupedNumericAssetIds(register, register.mapping, rows), [
-    { row_number: 2, value: "217076" },
-    { row_number: 3, value: "1083.0912" },
+  assert.deepEqual(convertedNumericIdentifiers(register, register.mapping, rows), [
+    { row_number: 2, field: "asset_code", value: "217076" },
+    { row_number: 3, field: "asset_code", value: "1083.0912" },
   ]);
+  assert.match(rows[2].input_errors[0].message, /precision or formatting/);
 });
 
 test("error report prevents spreadsheet formula injection", () => {
@@ -366,7 +396,7 @@ test("saved reconciliation exports include exclusions and safe Excel text", asyn
   const sheet = book.getWorksheet("Reconciliation report");
   assert.equal(sheet.getCell("B6").value, "=1+1");
   assert.equal(sheet.getCell("B6").formula, undefined);
-  assert.match(sheet.getCell("L7").value, /Unknown division/);
+  assert.match(sheet.getCell("M7").value, /Unknown division/);
   assert.equal(book.getWorksheet("Structure reconciliation").getCell("B2").value, "North West");
   assert.match(makeReconciliationReport(report, null, null, reconciliation), /North West/);
 });

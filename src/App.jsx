@@ -10,6 +10,7 @@ import { useMaintenanceStatus } from "./useMaintenanceStatus";
 import { shouldShowMaintenance } from "./maintenanceStatus";
 import PlantBulkImport, { PlantAuditHistory } from "./PlantBulkImport";
 import { normalizePlantTypeName } from "./plantImportWorkbook";
+import { plantImportErrorMessage } from "./plantImportErrors";
 import {
   MAINTENANCE_APP_URL,
   OPEN_APP_LABEL,
@@ -2531,6 +2532,7 @@ function PlantManagementPage() {
   const [newDisplayName, setNewDisplayName] = useState("");
   const [newSerialNumber, setNewSerialNumber] = useState("");
   const [newMachineReg, setNewMachineReg] = useState("");
+  const [newMachineIdentifier, setNewMachineIdentifier] = useState("");
   const [newSupplier, setNewSupplier] = useState("");
   const [newPlantType, setNewPlantType] = useState("");
   const [newSelectedDivisionIds, setNewSelectedDivisionIds] = useState([]);
@@ -2541,6 +2543,7 @@ function PlantManagementPage() {
   const [editDisplayName, setEditDisplayName] = useState("");
   const [editSerialNumber, setEditSerialNumber] = useState("");
   const [editMachineReg, setEditMachineReg] = useState("");
+  const [editMachineIdentifier, setEditMachineIdentifier] = useState("");
   const [editSupplier, setEditSupplier] = useState("");
   const [editPlantType, setEditPlantType] = useState("");
   const [editSelectedDivisionIds, setEditSelectedDivisionIds] = useState([]);
@@ -2557,7 +2560,7 @@ function PlantManagementPage() {
     if (error?.code === "23505" && /plant_assets_(normalized_asset_code_unique|asset_code_unique|asset_code_key)/.test(String(error?.message || ""))) {
       return "An Asset ID with the same spelling, ignoring case and surrounding whitespace, already exists.";
     }
-    return error.message;
+    return plantImportErrorMessage(error, "save the plant item");
   }
 
   async function loadPlantData() {
@@ -2587,7 +2590,7 @@ function PlantManagementPage() {
       const { data: primaryAssetRows, error: primaryAssetError } = await withAuthRetry(() =>
         supabase
           .from("plant_assets")
-          .select("id, asset_code, display_name, serial_number, machine_reg, supplier, plant_type, division_id, is_active, created_at")
+          .select("id, asset_code, display_name, serial_number, machine_reg, machine_identifier, supplier, plant_type, division_id, is_active, created_at")
           .order("asset_code", { ascending: true })
       );
 
@@ -2665,7 +2668,7 @@ function PlantManagementPage() {
         setNewSelectedDivisionIds([divisionRows[0].id]);
       }
     } catch (err) {
-      setMessage(`Error loading plant data: ${err.message}`);
+      setMessage(plantImportErrorMessage(err, "load plant data"));
     } finally {
       setLoading(false);
     }
@@ -2761,10 +2764,15 @@ function PlantManagementPage() {
     const displayName = newDisplayName.trim();
     const serialNumber = newSerialNumber.trim();
     const machineReg = newMachineReg.trim();
+    const machineIdentifier = newMachineIdentifier.trim();
     const trimmedOtherDivision = otherDivisionName.trim();
 
     if (!assetCode) {
       setMessage("Asset ID is required.");
+      return;
+    }
+    if ([assetCode, serialNumber, machineReg, machineIdentifier].some((value) => /^n\s*\/\s*a$/i.test(value))) {
+      setMessage("Identifiers cannot be N/A. Leave unavailable identifiers blank.");
       return;
     }
     if (newSelectedDivisionIds.length === 0 && !trimmedOtherDivision) {
@@ -2802,6 +2810,7 @@ function PlantManagementPage() {
             display_name: displayName || assetCode,
             serial_number: serialNumber || null,
             machine_reg: machineReg || null,
+            machine_identifier: machineIdentifier || null,
             supplier,
             plant_type: plantType,
             division_id: primaryDivisionId,
@@ -2812,7 +2821,7 @@ function PlantManagementPage() {
       );
 
       if (insertAssetPrimaryError) {
-        if (!hasMissingPlantIdentifierColumns(insertAssetPrimaryError)) {
+        if (!hasMissingPlantIdentifierColumns(insertAssetPrimaryError) || serialNumber || machineReg || machineIdentifier) {
           throw insertAssetPrimaryError;
         }
 
@@ -2859,6 +2868,7 @@ function PlantManagementPage() {
       setNewDisplayName("");
       setNewSerialNumber("");
       setNewMachineReg("");
+      setNewMachineIdentifier("");
       setNewSupplier("");
       setNewPlantType("");
       setNewSelectedDivisionIds([]);
@@ -2879,6 +2889,7 @@ function PlantManagementPage() {
     setEditDisplayName(assetRow.display_name || "");
     setEditSerialNumber(assetRow.serial_number || "");
     setEditMachineReg(assetRow.machine_reg || "");
+    setEditMachineIdentifier(assetRow.machine_identifier || "");
     setEditSupplier(assetRow.supplier || "");
     setEditPlantType(assetRow.plant_type || "");
     setEditSelectedDivisionIds(Array.isArray(assetRow.division_ids) ? assetRow.division_ids : []);
@@ -2893,6 +2904,7 @@ function PlantManagementPage() {
     setEditDisplayName("");
     setEditSerialNumber("");
     setEditMachineReg("");
+    setEditMachineIdentifier("");
     setEditSupplier("");
     setEditPlantType("");
     setEditSelectedDivisionIds([]);
@@ -2905,10 +2917,17 @@ function PlantManagementPage() {
     const displayName = editDisplayName.trim();
     const serialNumber = editSerialNumber.trim();
     const machineReg = editMachineReg.trim();
+    const machineIdentifier = editMachineIdentifier.trim();
     const trimmedOtherDivision = editOtherDivisionName.trim();
 
     if (!assetCode) {
       setMessage("Asset ID is required.");
+      return;
+    }
+    if ([[assetCode, assetRow.asset_code], [serialNumber, assetRow.serial_number],
+      [machineReg, assetRow.machine_reg], [machineIdentifier, assetRow.machine_identifier]]
+      .some(([value, previous]) => /^n\s*\/\s*a$/i.test(value) && value !== previous)) {
+      setMessage("Identifiers cannot be N/A. Leave unavailable identifiers blank.");
       return;
     }
     if (editSelectedDivisionIds.length === 0 && !trimmedOtherDivision) {
@@ -2945,6 +2964,7 @@ function PlantManagementPage() {
             display_name: displayName || assetCode,
             serial_number: serialNumber || null,
             machine_reg: machineReg || null,
+            machine_identifier: machineIdentifier || null,
             supplier,
             plant_type: plantType,
             division_id: primaryDivisionId,
@@ -2953,7 +2973,7 @@ function PlantManagementPage() {
       );
 
       if (updatePrimaryError) {
-        if (!hasMissingPlantIdentifierColumns(updatePrimaryError)) {
+        if (!hasMissingPlantIdentifierColumns(updatePrimaryError) || serialNumber || machineReg || machineIdentifier) {
           throw updatePrimaryError;
         }
 
@@ -3043,7 +3063,7 @@ function PlantManagementPage() {
     return (divisionFilter === "all" || (Array.isArray(item.division_ids) && item.division_ids.includes(divisionFilter)))
       && (!supplierFilter || item.supplier === supplierFilter)
       && (!plantTypeFilter || item.plant_type === plantTypeFilter)
-      && [item.asset_code, item.display_name, item.serial_number, item.machine_reg, item.supplier, item.plant_type]
+      && [item.asset_code, item.display_name, item.serial_number, item.machine_reg, item.machine_identifier, item.supplier, item.plant_type]
         .some((value) => String(value || "").toLowerCase().includes(plantSearch.trim().toLowerCase()));
   });
 
@@ -3093,6 +3113,8 @@ function PlantManagementPage() {
             onChange={(e) => setNewMachineReg(e.target.value)}
             style={{ padding: 10, borderRadius: 6, border: "1px solid #ddd" }}
           />
+          <input type="text" placeholder="Machine Reg / Serial Number (optional)" value={newMachineIdentifier}
+            onChange={(e) => setNewMachineIdentifier(e.target.value)} style={{ padding: 10, borderRadius: 6, border: "1px solid #ddd" }} />
           <input type="text" list="plant-suppliers" placeholder="Supplier (optional)" value={newSupplier}
             onChange={(e) => setNewSupplier(e.target.value)} style={{ padding: 10, borderRadius: 6, border: "1px solid #ddd" }} />
           <input type="text" list="plant-types" placeholder="Plant type (optional)" value={newPlantType}
@@ -3205,6 +3227,7 @@ function PlantManagementPage() {
               <th style={{ textAlign: "left", padding: 10 }}>Plant Description</th>
               <th style={{ textAlign: "left", padding: 10 }}>Serial Number</th>
               <th style={{ textAlign: "left", padding: 10 }}>Machine Reg</th>
+              <th style={{ textAlign: "left", padding: 10 }}>Machine Reg / Serial Number</th>
               <th style={{ textAlign: "left", padding: 10 }}>Supplier</th>
               <th style={{ textAlign: "left", padding: 10 }}>Plant Type</th>
               <th style={{ textAlign: "left", padding: 10 }}>Divisions</th>
@@ -3264,6 +3287,10 @@ function PlantManagementPage() {
                     ) : (
                       assetRow.machine_reg || "-"
                     )}
+                  </td>
+                  <td style={{ padding: 10 }}>
+                    {isEditing ? <input aria-label="Edit Machine Reg / Serial Number" value={editMachineIdentifier}
+                      onChange={(e) => setEditMachineIdentifier(e.target.value)} /> : assetRow.machine_identifier || "-"}
                   </td>
                   <td style={{ padding: 10 }}>
                     {isEditing ? <input aria-label="Edit supplier" list="plant-suppliers" value={editSupplier} onChange={(e) => setEditSupplier(e.target.value)} /> : assetRow.supplier || "-"}

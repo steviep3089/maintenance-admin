@@ -57,6 +57,13 @@
 .plant-import-check { display: flex; align-items: flex-start; gap: 8px; margin-top: 14px; font-size: 13px; }
 .plant-import-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin: 18px 0; }
 .plant-import-stats-three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.plant-import-stat-button { text-align: left; background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 8px; padding: 13px; cursor: pointer; }
+.plant-import-stat-button span { display: block; color: #6b7280; font-size: 12px; }
+.plant-import-stat-button strong { display: block; font-size: 22px; margin-top: 4px; }
+.plant-import-missing { padding: 12px 0; border-top: 1px solid #e5e7eb; }
+.plant-machinery-details { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin: 16px 0; }
+.plant-machinery-details dt { color: #6b7280; font-size: 12px; }
+.plant-machinery-details dd { margin: 4px 0 0; overflow-wrap: anywhere; }
 .plant-import-stats > div { background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 8px; padding: 13px; }
 .plant-import-stats span { display: block; color: #6b7280; font-size: 12px; }
 .plant-import-stats strong { display: block; font-size: 22px; margin-top: 4px; }

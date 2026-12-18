@@ -73,27 +73,29 @@ Never alter notification configuration or existing Maintenance grants.
 Plant Management administrators can download the two-sheet workbook, enter
 assets on Plant Import, preview exclusions and warnings, and confirm selected rows.
 Asset ID and at least one division are required; the description,
-serial number, registration, supplier and plant type are optional. Text is recommended for identifiers:
+serial number, registration, combined machine identifier, supplier and plant type are optional. Text is recommended for identifiers:
 Excel may already have discarded leading zeros or significant digits from numeric
 cells. Simple numeric zero-padding and fixed-decimal formats are supported;
-ambiguous formats and precision are flagged for administrator review. Existing
-numeric identifiers within Excel's precision limit can be accepted as a group
-only after an administrator checks the displayed values against the source;
-leading zeros already lost by Excel cannot be recovered. Existing
+ambiguous formats and unsafe precision are flagged for administrator review.
+Reliably representable numeric cells are converted to text automatically and
+listed in an optional review. Excel may already have removed leading zeros or
+formatting; those cannot be reconstructed. Existing
 division names are matched without regard to case, and repeated names on a row
 are assigned only once. New divisions are created only after an administrator
 accepts the staged reconciliation and confirms an import that uses them. Files are limited
 to 2 MB and 500 data rows; formulas are rejected. The original distributed
 template remains compatible. The download fetches the
 division list afresh; workbook copies are snapshots and should be re-downloaded
-if the divisions change. Both the original five-column and extended seven-column
-templates are supported. Recognised, unambiguous columns are mapped automatically;
+if the divisions change. The original five-column, seven-column and new
+eight-column templates are supported. Recognised, unambiguous columns are mapped automatically;
 missing optional columns do not prevent review. Administrators can inspect and
 change the mappings. Missing required or ambiguous recognised columns require review.
 When a register has multiple eligible worksheets, the administrator must
 select the intended sheet; the Guide sheet is never imported.
-The `Machine` heading is never automatically assigned; an administrator must
-confirm registration, serial number or intentional exclusion. Region values are reconciled per upload.
+Unclassified `Machine` and standalone `Machine Reg` columns map to the combined
+identifier without guessing whether they are registrations or serial numbers.
+When both separate registration and serial columns are supplied, they remain
+separate. Existing template columns retain their original meaning. Region values are reconciled per upload.
 Unique exact matches in the available catalogues are accepted automatically and
 recorded as automatic matches in the existing reconciliation audit. They can be
 reviewed and changed before confirmation; ambiguous names are never auto-linked.
@@ -119,13 +121,23 @@ the catalogue name `Tanker / Bowser`. Potential spelling conflicts require
 explicit review before a separate entry can be created. Existing machinery is
 not backfilled.
 
-The machinery review groups eligible numeric Asset IDs and possible serial
-numbers for explicit checking. Each possible serial value can be kept as a
-registration or moved to an empty serial-number field; other validation errors
-remain. Missing IDs, duplicate or possible matching records, and other errors
+The combined identifier is stored separately from existing registration and
+serial fields, which are neither reclassified nor merged. The existing Contracts
+lookup currently returns only `asset_no`, `serial_no` and `machine_reg`; a
+separately reviewed Contracts integration must extend its signed lookup and
+client search to include `machine_identifier`. Checksheet fields that require a
+known registration or serial number should display N/A when unavailable, not
+copy an unclassified identifier into either field or store N/A as a value.
+No Contracts or mobile deployment is part of this change.
+
+The machinery review lists automatic numeric conversions for optional checking.
+Missing Asset IDs require a manual ID, a generated ID, or explicit exclusion.
+Generated references use a database sequence and the `AUTO-` prefix; allocation
+does not create machinery, can leave gaps, and the normal unique constraint is
+checked again at confirmation. Missing IDs, duplicate or possible matching records, and other errors
 are grouped separately. Issue counts distinguish decisions from affected rows;
-numeric IDs count as one group decision, while other categories count each
-affected record. Records can be searched and paged. The final confirmation
+optional numeric conversion reviews are not counted as outstanding decisions.
+Records can be searched and paged. The final confirmation
 summarises selected changes, additions and exclusions and links excluded rows
 back to review. Counts are based on the preview and are revalidated on saving.
 The final confirmation is a separate step, and no data is written while
@@ -168,19 +180,23 @@ reference, outcomes, decisions, reasons and values. Administrators can page
 through import history and view or download reports as CSV or Excel. Treat
 these reports as operational data.
 
-Run `node --test scripts\plant-import.test.mjs` and `npm run build` before a
-release. After separate approval, check for collisions using the exact
+Run `node --test scripts\plant-import.test.mjs scripts\plant-machine-identifier-db.test.mjs`
+and `npm run build` before a release. After separate approval, check for collisions using the exact
 `lower(regexp_replace(asset_code, '^[[:space:]]+|[[:space:]]+$', '', 'g'))`
 expression. Resolve collisions through a separately approved, auditable process;
 never delete or merge history automatically. Apply
 `supabase/sql/plant-import/20261216_plant_import.sql`, then
 `supabase/sql/plant-import/20261216_plant_reconciliation.sql`, then
-`supabase/sql/plant-import/20261217_plant_register_fields.sql` explicitly before
+`supabase/sql/plant-import/20261217_plant_register_fields.sql`, then
+`supabase/sql/plant-import/20261218_plant_machine_identifier.sql` explicitly before
 releasing the portal; never use `db push`. On an installation that already has
-the first two migrations, apply only the third. The unique index also protects
+the first three migrations, apply only the fourth. The unique index also protects
 manual inserts and edits. Index creation takes a table lock and fails the whole
 reconciliation SQL transaction if a collision appears. Plan a maintenance
-window and recheck immediately beforehand.
+window and recheck immediately beforehand. Isolated PostgreSQL 17 tests covered
+concurrent allocation, confirmation retries and conflicting manual Asset IDs;
+repeat these checks on a representative non-production environment before release.
+In-memory PGlite tests do not establish multi-session concurrency.
 
 The preview uses definer rights for duplicate detection, but only administrators
 may invoke it and inactive assets return no details. The confirmation wrapper
@@ -193,6 +209,10 @@ is revoked from authenticated users. The SQL creates a database role and
 temporarily grants role membership and schema CREATE to transfer function
 ownership, then revokes those temporary grants. Confirm the deployment account
 has the necessary role-creation and membership privileges before release.
+The combined-identifier migration and rollback temporarily obtain the executor
+membership needed to manage its owned confirmation function. They restore and
+verify the deployment role's original membership grants and options; the
+migration also restores and verifies the original public-schema grants.
 The reconciliation transaction may add explicitly approved divisions, suppliers
 and plant types and updates the same asset UUID, never deletes/recreates it.
 Division creation uses the existing RLS-authorized `divisions` table. The wrapper
@@ -245,7 +265,15 @@ advisories affect its Node implementation; the portal's browser realtime client
 uses the native WebSocket. Keep its update, the PDF upgrade and unrelated
 development dependency advisories separate from this release.
 
-To roll back, restore the previous portal deployment, then apply
+To roll back the combined identifier changes, restore the previous portal
+deployment, then use `20261218_plant_machine_identifier_rollback.sql`. This
+rollback refuses to run if any combined identifiers have been recorded; preserve
+those values and agree a separate migration before proceeding. Run it with a
+deployment role that can temporarily obtain the existing executor role; do not
+change the owner of the confirmation function or unrelated objects.
+
+To roll back the earlier catalogue changes, first roll back the combined
+identifier changes as above, then apply
 `20261217_plant_register_fields_rollback.sql` to restore the previous import
 functions while retaining the supplier/type columns, catalogues and data. A
 reviewed forward migration is required before reapplying the new functions,

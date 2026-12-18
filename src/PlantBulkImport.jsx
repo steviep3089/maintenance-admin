@@ -1,18 +1,20 @@
 import React, { useEffect, useRef, useState } from "react";
 import { supabase } from "./supabaseClient";
-import { applyMachineValueDecisions, columnSamples, downloadBlob, groupedMachineValueRows, groupedNumericAssetIds, makeErrorReport, makePlantTemplate, makeReconciliationReport, makeReconciliationWorkbook, mappedValueGroups, normalizePlantTypeName, readPlantRegister, mapPlantRegister, summarizeReconciliation } from "./plantImportWorkbook";
-import { confirmationSummary, exclusionReasons, hasInvalidEdit, isExcluded as excluded, machineryIssues, machineryStatus } from "./plantImportReview";
+import { columnSamples, convertedNumericIdentifiers, downloadBlob, makeErrorReport, makePlantTemplate, makeReconciliationReport, makeReconciliationWorkbook, mappedValueGroups, normalizePlantTypeName, readPlantRegister, mapPlantRegister, summarizeReconciliation } from "./plantImportWorkbook";
+import { confirmationSummary, exclusionReasons, hasInvalidEdit, isExcluded as excluded, isUnchangedExisting, machineryIssues, machineryStatus } from "./plantImportReview";
 import { confirmationErrorMessage, PlantImportValidationError, plantImportErrorMessage } from "./plantImportErrors";
 import "./PlantBulkImport.css";
 
 const buttonStyle = { padding: "9px 14px", borderRadius: 6, border: "1px solid #cbd5e1", cursor: "pointer" };
 const pendingKey = "plant-import-pending-confirmation";
-const fields = [["description", "Plant description"], ["serial_number", "Serial number"], ["machine_reg", "Machine registration"], ["supplier", "Supplier"], ["plant_type", "Plant type"]];
+const fields = [["description", "Plant description"], ["machine_identifier", "Machine Reg / Serial Number"], ["serial_number", "Serial number"], ["machine_reg", "Machine registration"], ["supplier", "Supplier"], ["plant_type", "Plant type"]];
 const normalized = (value) => String(value || "").trim().toLowerCase();
+const uncertainAssetIds = (rows) => rows.filter((row) => row.input_errors?.some((error) =>
+  error.field === "asset_code" && /may have lost precision or formatting/.test(error.message)));
 
 function StatusBadge({ status }) {
-  const tone = ["Matched", "Accepted", "Ready", "New"].includes(status) ? "green"
-    : status === "Suggested" ? "blue"
+  const tone = ["Matched", "Accepted", "Ready"].includes(status) ? "green"
+    : ["Suggested", "New"].includes(status) ? "blue"
       : ["Skipped", "Excluded"].includes(status) ? "grey"
         : status === "Error" ? "red" : "amber";
   return <span className={`plant-import-badge plant-import-badge-${tone}`}>{status}</span>;
@@ -161,7 +163,7 @@ function decisionError(kind, entry, options) {
 }
 
 function decisionStatus(entry) {
-  if (!entry.reviewed) return entry.action === "suggested" ? "Suggested" : "Needs review";
+  if (!entry.reviewed) return entry.action === "suggested" ? "Suggested" : "Requires review";
   if (["defer", "disregard"].includes(entry.action)) return "Skipped";
   return entry.action === "create" ? "New" : "Matched";
 }
@@ -229,7 +231,7 @@ function EntityReconciliation({ plan, options, onChange, onApply, onBack, disabl
       <div><span>Queries remaining</span><strong>{remaining.length}</strong></div>
     </div>
     <div className="plant-import-help"><strong>Machinery checks in the next step</strong>
-      <p>Numeric Asset IDs: {reviewChecks.numeric} · Possible serial numbers: {reviewChecks.serial} · Missing Asset IDs: {reviewChecks.missing} · Other checks: {reviewChecks.other}</p>
+      <p>Identifier issues: {reviewChecks.numeric} · Missing Asset IDs: {reviewChecks.missing} · Other checks: {reviewChecks.other}</p>
       <p>One record can appear in more than one group. Existing machinery is checked in the next step.</p>
     </div>
     <div className="plant-import-banner">
@@ -245,7 +247,7 @@ function EntityReconciliation({ plan, options, onChange, onApply, onBack, disabl
           <option value="all">All categories</option>{Object.entries(entityLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
         </select></label>
         <label>Status<select value={status} onChange={(event) => { setStatus(event.target.value); setPage(0); }}>
-          <option value="all">All statuses</option>{["Suggested", "Needs review", "Matched", "New", "Skipped"].map((item) => <option key={item}>{item}</option>)}
+          <option value="all">All statuses</option>{["Suggested", "Requires review", "Matched", "New", "Skipped"].map((item) => <option key={item}>{item}</option>)}
         </select></label>
       </div>
       <div className="plant-import-table-wrap"><table className="plant-import-table"><thead><tr><th>Category</th><th>Incoming name</th><th>Machines</th><th>Status</th><th /></tr></thead>
@@ -328,7 +330,7 @@ function initialDecision(row) {
 }
 
 function ReviewInputErrors({ source, disabled, onReview }) {
-  const editable = [["asset_code", "Asset ID"], ["description", "Plant description"], ["serial_number", "Serial number"],
+    const editable = [["asset_code", "Asset ID"], ["description", "Plant description"], ["machine_identifier", "Machine Reg / Serial Number"], ["serial_number", "Serial number"],
     ["machine_reg", "Machine registration"], ["supplier", "Supplier"], ["plant_type", "Plant type"], ["divisions", "Divisions"]];
   const [values, setValues] = useState(() => Object.fromEntries(editable.map(([field]) => [field, source[field] || ""])));
   return <details>
@@ -341,6 +343,19 @@ function ReviewInputErrors({ source, disabled, onReview }) {
     </label>)}
     <button type="button" style={buttonStyle} disabled={disabled} onClick={() => onReview(values)}>Confirm corrected values and refresh preview</button>
   </details>;
+}
+
+function MissingAssetId({ row, source, disabled, onSave, onGenerate, onExclude }) {
+  const [value, setValue] = useState("");
+  return <div className="plant-import-missing">
+    <strong>Excel row {row.row_number}</strong>
+    <p>Enter an Asset ID, generate one, or exclude this record.</p>
+    <p>{row.description || "(No description)"} · {row.supplier || "No supplier"} · {row.plant_type || "No plant type"} · {row.division_names.join(", ") || "No division"} · {source.machine_identifier || source.machine_reg || source.serial_number || "No machine identifier"}</p>
+    <label>Asset ID <input value={value} disabled={disabled} onChange={(event) => setValue(event.target.value)} /></label>{" "}
+    <button type="button" className="plant-btn plant-btn-secondary" disabled={disabled || !value.trim()} onClick={() => onSave(value)}>Use Asset ID</button>{" "}
+    <button type="button" className="plant-btn plant-btn-secondary" disabled={disabled} onClick={onGenerate}>Generate Asset ID</button>{" "}
+    <button type="button" className="plant-btn plant-btn-secondary" disabled={disabled} onClick={onExclude}>Exclude this record</button>
+  </div>;
 }
 
 export function PlantAuditHistory({ assetId, withAuthRetry }) {
@@ -418,10 +433,10 @@ function ImportReport({ history }) {
     </details>}
     <details><summary>View reconciliation report</summary>
       <div style={{ overflowX: "auto" }}><table>
-        <thead><tr>{["Excel row", "Uploaded ID", "Matched ID", "Outcome", "Uploaded", "Previous", "Replacement", "Decisions", "Reasons"]
+        <thead><tr>{["Excel row", "Uploaded ID", "Matched ID", "Generated", "Outcome", "Uploaded", "Previous", "Replacement", "Decisions", "Reasons"]
           .map((heading) => <th key={heading}>{heading}</th>)}</tr></thead>
         <tbody>{history.report.map((row) => <tr key={row.row_number}>
-          <td>{row.row_number}</td><td>{row.uploaded_asset_code}</td><td>{row.asset_code}</td><td>{row.outcome}</td>
+          <td>{row.row_number}</td><td>{row.uploaded_asset_code}</td><td>{row.asset_code}</td><td>{row.asset_id_generated ? "Yes" : "No"}</td><td>{row.outcome}</td>
           <td><pre>{JSON.stringify(row.uploaded, null, 2)}</pre></td>
           <td><pre>{JSON.stringify(row.before, null, 2)}</pre></td>
           <td><pre>{JSON.stringify(row.after, null, 2)}</pre></td>
@@ -468,11 +483,10 @@ function PlantImportHistory({ withAuthRetry }) {
   </section>;
 }
 
-function ColumnMappingEditor({ file, register, mapping, sheetReviewed, machineReviewed, disabled, hasPreviousReview, onApply, onBack }) {
+function ColumnMappingEditor({ file, register, mapping, sheetReviewed, disabled, hasPreviousReview, onApply, onBack }) {
   const [selectedRegister, setSelectedRegister] = useState(register);
   const [selectedMapping, setSelectedMapping] = useState(mapping);
   const [sheetChecked, setSheetChecked] = useState(sheetReviewed);
-  const [machineChecked, setMachineChecked] = useState(machineReviewed);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
@@ -484,7 +498,6 @@ function ColumnMappingEditor({ file, register, mapping, sheetReviewed, machineRe
       setSelectedRegister(loaded);
       setSelectedMapping(loaded.mapping);
       setSheetChecked(true);
-      setMachineChecked(false);
     } catch (problem) {
       setError(plantImportErrorMessage(problem, "read the worksheet"));
     } finally { setLoading(false); }
@@ -497,13 +510,10 @@ function ColumnMappingEditor({ file, register, mapping, sheetReviewed, machineRe
       if (!selectedMapping.asset_code || !selectedMapping.divisions) {
         throw new PlantImportValidationError("Map Asset ID and divisions / region before continuing.");
       }
-      if (selectedRegister.columns.some((column) => column.name.toLowerCase() === "machine") && !machineChecked) {
-        throw new PlantImportValidationError("Review the Machine column and confirm its mapping or intentional exclusion.");
-      }
       const changed = register.sheet.name !== selectedRegister.sheet.name ||
         Object.keys(selectedMapping).some((field) => selectedMapping[field] !== mapping[field]);
       if (hasPreviousReview && changed && !window.confirm("Changing columns or worksheet will reset your review decisions. Continue?")) return;
-      onApply(selectedRegister, selectedMapping, sheetChecked, machineChecked);
+      onApply(selectedRegister, selectedMapping, sheetChecked);
     } catch (problem) {
       setError(plantImportErrorMessage(problem, "prepare the reconciliation"));
     }
@@ -522,24 +532,20 @@ function ColumnMappingEditor({ file, register, mapping, sheetReviewed, machineRe
     <div className="plant-import-mapping-head"><span>Plant field</span><span>Spreadsheet column</span><span>Examples</span></div>
     {[
       ["asset_code", "Asset ID"], ["supplier", "Supplier"], ["plant_type", "Plant type"],
-      ["description", "Plant description"], ["machine_reg", "Machine registration"],
+      ["description", "Plant description"], ["machine_identifier", "Machine Reg / Serial Number"], ["machine_reg", "Machine registration"],
       ["serial_number", "Serial number"], ["divisions", "Divisions / region"],
     ].map(([field, label]) => <div key={field} className="plant-import-mapping-row">
       <label htmlFor={`plant-map-${field}`}>{label}{["asset_code", "divisions"].includes(field) && <span className="plant-required"> Required</span>}</label>
       <select id={`plant-map-${field}`} value={selectedMapping[field] || ""} disabled={disabled || loading} onChange={(event) => {
         setSelectedMapping((previous) => ({ ...previous, [field]: event.target.value }));
-        if (field === "machine_reg" || field === "serial_number") setMachineChecked(false);
       }}>
         <option value="">Not mapped</option>
         {selectedRegister.columns.filter((column) => !column.ignored &&
-          (column.name.toLowerCase() !== "machine" || field === "machine_reg" || field === "serial_number")).map((column) =>
+          (column.name.toLowerCase() !== "machine" || ["machine_identifier", "machine_reg", "serial_number"].includes(field))).map((column) =>
           <option key={column.index} value={String(column.index)}>{column.name} (column {column.index})</option>)}
       </select>
       <span className="plant-import-samples">{selectedMapping[field] ? columnSamples(selectedRegister, selectedMapping[field]).join(" · ") || "(blank)" : "—"}</span>
     </div>)}
-    {selectedRegister.columns.some((column) => column.name.toLowerCase() === "machine") &&
-      <label className="plant-import-check"><input type="checkbox" checked={machineChecked} disabled={disabled || loading} onChange={(event) => setMachineChecked(event.target.checked)} />
-        I have checked whether Machine contains registrations or serial numbers, or left it unmapped.</label>}
     {error && <p className="plant-import-error" role="alert">{error}</p>}
     <div className="plant-import-footer">{onBack && <button type="button" className="plant-btn plant-btn-secondary" onClick={onBack} disabled={disabled || loading}>Back to upload</button>}
       <button type="button" className="plant-btn plant-btn-primary" disabled={disabled || loading} onClick={apply}>Apply column mapping</button></div>
@@ -551,14 +557,12 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
   const [register, setRegister] = useState(null);
   const [mapping, setMapping] = useState({});
   const [sheetReviewed, setSheetReviewed] = useState(false);
-  const [machineReviewed, setMachineReviewed] = useState(false);
-  const [numericGroupReviewed, setNumericGroupReviewed] = useState(false);
   const [stage, setStage] = useState(1);
   const [reviewSummary, setReviewSummary] = useState({ rows: [] });
-  const [serialChoices, setSerialChoices] = useState({});
   const [reviewedConflicts, setReviewedConflicts] = useState({});
   const [machineSearch, setMachineSearch] = useState("");
   const [machineStatus, setMachineStatus] = useState("all");
+  const [machineView, setMachineView] = useState("attention");
   const [machinePage, setMachinePage] = useState(0);
   const [machinePageSize, setMachinePageSize] = useState(10);
   const [expandedRow, setExpandedRow] = useState(null);
@@ -594,21 +598,19 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
       element.querySelector("summary")?.focus();
       scrollToRow.current = null;
     }
-  }, [stage, expandedRow, machinePage, machinePageSize, machineSearch, machineStatus]);
+  }, [stage, expandedRow, machinePage, machinePageSize, machineSearch, machineStatus, machineView]);
 
   function reset() {
     setFile(null);
     setRegister(null);
     setMapping({});
     setSheetReviewed(false);
-    setMachineReviewed(false);
-    setNumericGroupReviewed(false);
     setStage(1);
     setReviewSummary({ rows: [] });
-    setSerialChoices({});
     setReviewedConflicts({});
     setMachineSearch("");
     setMachineStatus("all");
+    setMachineView("attention");
     setMachinePage(0);
     setExpandedRow(null);
     scrollToRow.current = null;
@@ -636,7 +638,6 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
   }
 
   async function preparePreview(parsed, reconciliation = auditReconciliation) {
-    const sourceUnchanged = JSON.stringify(rows) === JSON.stringify(parsed);
     const newNames = Object.fromEntries(Object.entries(reconciliation).map(([kind, entries]) => [
       kind,
       new Set(entries.filter((entry) => entry.action === "create").map((entry) =>
@@ -687,10 +688,6 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
     }).map((row) => [row.row_number, true])));
     setRows(parsed);
     setPreview(displayData);
-    if (!sourceUnchanged) {
-      setNumericGroupReviewed(false);
-      setSerialChoices({});
-    }
   }
 
   async function previewImport() {
@@ -707,10 +704,9 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
       setRegister(loaded);
       setMapping(loaded.mapping);
       setSheetReviewed(loaded.sheetNames.length === 1);
-      setMachineReviewed(false);
       if (loaded.sheetNames.length === 1 && loaded.mapping.asset_code && loaded.mapping.divisions &&
-        !loaded.ambiguousFields.length && !loaded.columns.some((column) => column.name.toLowerCase() === "machine")) {
-        openReconciliation(loaded, loaded.mapping, true, false, true);
+        !loaded.ambiguousFields.length) {
+        openReconciliation(loaded, loaded.mapping, true, true);
       } else {
         setStage(2);
       }
@@ -719,7 +715,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
     } finally { setBusy(false); }
   }
 
-  function openReconciliation(selectedRegister, selectedMapping, selectedSheetReviewed, selectedMachineReviewed, fresh = false) {
+  function openReconciliation(selectedRegister, selectedMapping, selectedSheetReviewed, fresh = false) {
     setMessage("");
     const sourceRegions = Object.fromEntries(mappedValueGroups(selectedRegister, selectedMapping, "divisions").map((item) => [item.name, item.name]));
     const parsed = mapPlantRegister(selectedRegister, selectedMapping, sourceRegions);
@@ -728,7 +724,6 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
     setRegister(selectedRegister);
     setMapping(selectedMapping);
     setSheetReviewed(selectedSheetReviewed);
-    setMachineReviewed(selectedMachineReviewed);
     setReviewSummary({ rows: parsed });
     if (changed) {
       setEntityPlan(createEntityPlan(selectedRegister, selectedMapping, { divisions, suppliers, plantTypes }));
@@ -737,8 +732,6 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
       setPreview(null);
       setDecisions({});
       setReviewedConflicts({});
-      setNumericGroupReviewed(false);
-      setSerialChoices({});
     }
     setStage(3);
   }
@@ -797,7 +790,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
     setBusy(true);
     setMessage("");
     try {
-      await preparePreview(rows.map((row) => row.row_number === rowNumber ? { ...row, asset_code: assetCode } : row));
+      await preparePreview(rows.map((row) => row.row_number === rowNumber ? { ...row, asset_code: assetCode, asset_id_generated: false } : row));
       setMessage("Candidate selected for comparison. Changed rows have been reset; review them again.");
     } catch (error) {
       setMessage(plantImportErrorMessage(error, "compare the selected machinery"));
@@ -811,6 +804,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
       await preparePreview(rows.map((row) => {
         if (row.row_number !== rowNumber) return row;
         const updated = { ...row, ...values };
+        if (values.asset_code !== row.asset_code) updated.asset_id_generated = false;
         delete updated.input_errors;
         return updated;
       }));
@@ -820,34 +814,43 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
     } finally { setBusy(false); }
   }
 
-  async function acceptGroupedNumericIdentifiers() {
-    if (!window.confirm(`Accept the ${groupedNumericIds.length} displayed numeric Asset IDs as text? Verify every value against the source register; leading zeros or digits already lost by Excel cannot be recovered.`)) return;
+  async function setAssetId(rowNumber, value) {
+    const assetCode = value.trim();
+    if (!assetCode || /^n\s*\/\s*a$/i.test(assetCode)) {
+      setMessage("Enter an Asset ID; N/A cannot be used as an identifier.");
+      return;
+    }
     setBusy(true);
     setMessage("");
     try {
-      const acceptedRows = new Set(groupedNumericIds.map((item) => item.row_number));
-      const updated = rows.map((row) => acceptedRows.has(row.row_number)
-        ? { ...row, input_errors: row.input_errors.filter((error) => error.field !== "asset_code") }
-        : row);
-      await preparePreview(updated);
-      setMessage(`Accepted ${groupedNumericIds.length} displayed numeric Asset ID value(s). Other row errors remain; changed rows have been reset.`);
+      await preparePreview(rows.map((row) => row.row_number === rowNumber ? {
+        ...row, asset_code: assetCode, asset_id_generated: false,
+        input_errors: (row.input_errors || []).filter((error) => error.field !== "asset_code"),
+      } : row));
     } catch (error) {
-      setMessage(plantImportErrorMessage(error, "accept the numeric Asset IDs"));
+      setMessage(plantImportErrorMessage(error, "check the Asset ID"));
     } finally { setBusy(false); }
   }
 
-  async function applySerialChoices() {
-    const chosen = Object.entries(serialChoices).filter(([, value]) => value === "serial" || value === "registration");
-    if (!chosen.length) { setMessage("Choose a destination for at least one Machine Reg value."); return; }
-    if (!window.confirm(`Apply the selected destinations to ${chosen.length} machine value(s)? Check them against the source register first.`)) return;
+  async function generateAssetIds(rowNumbers) {
+    if (!rowNumbers.length) return;
     setBusy(true);
     setMessage("");
     try {
-      const updated = applyMachineValueDecisions(rows, serialChoices);
-      await preparePreview(updated);
-      setMessage(`Reviewed ${chosen.length} machine value(s). Other row errors remain.`);
+      const { data, error } = await supabase.rpc("allocate_plant_asset_ids", { p_count: rowNumbers.length });
+      if (error) throw error;
+      if (!Array.isArray(data) || data.length !== rowNumbers.length ||
+        data.some((value) => typeof value !== "string" || !/^AUTO-\d{6,}$/.test(value)) || new Set(data).size !== data.length) {
+        throw new Error("Invalid generated Asset ID response");
+      }
+      const generated = new Map(rowNumbers.map((number, index) => [number, data[index]]));
+      await preparePreview(rows.map((row) => generated.has(row.row_number) ? {
+        ...row, asset_code: generated.get(row.row_number), asset_id_generated: true,
+        input_errors: (row.input_errors || []).filter((error) => error.field !== "asset_code"),
+      } : row));
+      setMessage("Review the proposed Asset IDs before confirming the import.");
     } catch (error) {
-      setMessage(plantImportErrorMessage(error, "review the machine values"));
+      setMessage(plantImportErrorMessage(error, "generate Asset IDs"));
     } finally { setBusy(false); }
   }
 
@@ -882,6 +885,14 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
   async function confirmImport() {
     if (confirming.current) return;
     if (pending?.error) { setMessage(pending.error); return; }
+    if (!pending) {
+      const unresolved = selected.find((row) => issueNumbers.has(row.row_number));
+      if (unresolved) {
+        setMessage("Resolve the outstanding issue or exclude this record before importing.");
+        reviewRow(unresolved.row_number);
+        return;
+      }
+    }
     if (!pending && preview.some((row) => hasInvalidEdit(row, decisions[row.row_number]))) {
       setMessage("A populated field cannot be replaced with a blank value. Retain it or enter a replacement.");
       return;
@@ -894,10 +905,11 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
     try {
       const requestRows = pending ? [] : preview.map((row) => {
         const decision = decisions[row.row_number];
-        const included = !excluded(row) && decision?.enabled;
+        const included = !excluded(row) && decision?.enabled && !decision?.excluded;
         const requestRow = {
           ...sourceByNumber.get(row.row_number),
           action: included ? (row.existing ? "update" : "create") : "exclude",
+          ...(decision?.excluded ? { exclusion_reason: "Excluded by administrator" } : {}),
           ...(row.existing && row.existing_asset?.is_active
             ? { expected: row.existing_asset, fields: decision.fields, add_divisions: decision.add_divisions } : {}),
         };
@@ -953,22 +965,18 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
     } finally { confirming.current = false; setBusy(false); }
   }
 
-  const selected = preview?.filter((row) => !excluded(row) && decisions[row.row_number]?.enabled) || [];
+  const selected = preview?.filter((row) => !excluded(row) && decisions[row.row_number]?.enabled && !decisions[row.row_number]?.excluded) || [];
   const sourceByNumber = new Map(rows.map((row) => [row.row_number, row]));
-  const groupedNumericIds = register && rows.length ? groupedNumericAssetIds(register, mapping, rows) : [];
-  const groupedSerialRows = groupedMachineValueRows(rows);
+  const groupedNumericIds = uncertainAssetIds(rows);
+  const convertedIdentifiers = register ? convertedNumericIdentifiers(register, mapping, rows) : [];
   const reviewRows = reviewSummary.rows.map((row) => rows.find((item) => item.row_number === row.row_number) || row);
-  const numericReviewRows = register ? groupedNumericAssetIds(register, mapping, reviewRows) : [];
-  const serialReviewRows = groupedMachineValueRows(reviewRows);
+  const numericReviewRows = uncertainAssetIds(reviewRows);
   const numericReviewNumbers = new Set(numericReviewRows.map((row) => row.row_number));
-  const serialReviewNumbers = new Set(serialReviewRows.map((row) => row.row_number));
   const reviewChecks = {
     numeric: numericReviewRows.length,
-    serial: serialReviewRows.length,
     missing: reviewRows.filter((row) => !row.asset_code).length,
     other: reviewRows.filter((row) => row.input_errors?.some((error) =>
-      !(numericReviewNumbers.has(row.row_number) && error.field === "asset_code" && /may have lost precision or formatting/.test(error.message)) &&
-      !(serialReviewNumbers.has(row.row_number) && error.field === "machine_reg" && /may be a serial number/.test(error.message)))).length,
+      !(numericReviewNumbers.has(row.row_number) && error.field === "asset_code" && /may have lost precision or formatting/.test(error.message)))).length,
   };
   const proposed = auditReconciliation
     ? Object.entries(auditReconciliation).flatMap(([kind, entries]) => entries
@@ -990,15 +998,25 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
   const uniqueProposed = proposed.filter((item, index) => proposed.findIndex((other) =>
     other.kind === item.kind && reconcileKey(item.kind, other.name) === reconcileKey(item.kind, item.name)) === index);
   const summary = confirmationSummary(preview || [], decisions, { suppliers, plantTypes });
-  const issues = machineryIssues(preview || [], rows, groupedNumericIds, groupedSerialRows, decisions, reviewedConflicts);
-  const issueDecisionCount = Number(issues.numeric.length > 0) +
-    issues.serial.length + issues.missing.length + issues.duplicates.length + issues.other.length;
-  const affectedCount = new Set(Object.values(issues).flat().map((row) => row.row_number)).size;
+  const issues = machineryIssues(preview || [], rows, groupedNumericIds, decisions, reviewedConflicts);
+  const issueNumbers = new Set(Object.values(issues).flat().map((row) => row.row_number));
+  const issueDecisionCount = Object.values(issues).reduce((total, group) => total + group.length, 0);
+  const excludedCount = (preview || []).filter((row) =>
+    decisions[row.row_number]?.excluded ||
+    (!issueNumbers.has(row.row_number) && (excluded(row) || (!decisions[row.row_number]?.enabled && !isUnchangedExisting(row))))).length;
   const filteredMachinery = (preview || []).filter((row) => {
     const source = sourceByNumber.get(row.row_number);
     const query = machineSearch.trim().toLowerCase();
-    return (machineStatus === "all" || machineryStatus(row, decisions[row.row_number], reviewedConflicts[row.row_number]) === machineStatus) &&
-      [row.row_number, row.asset_code, source?.original_asset_code, row.description, row.machine_reg, row.serial_number, row.supplier, row.plant_type]
+    const decision = decisions[row.row_number];
+    const chosen = !excluded(row) && decision?.enabled && !decision?.excluded;
+    const matchesView = machineView === "all" || (machineView === "attention" && issueNumbers.has(row.row_number)) ||
+      (machineView === "ready" && chosen && !issueNumbers.has(row.row_number)) ||
+      (machineView === "new" && chosen && !row.existing) ||
+      (machineView === "updated" && chosen && row.existing &&
+        confirmationSummary([row], decisions, { suppliers, plantTypes }).updated > 0) ||
+      (machineView === "excluded" && !chosen && (decision?.excluded || (!issueNumbers.has(row.row_number) && !isUnchangedExisting(row))));
+    return matchesView && (machineStatus === "all" || machineryStatus(row, decision, reviewedConflicts[row.row_number]) === machineStatus) &&
+      [row.row_number, row.asset_code, source?.original_asset_code, row.description, row.machine_identifier, row.machine_reg, row.serial_number, row.supplier, row.plant_type]
         .some((value) => String(value || "").toLowerCase().includes(query));
   });
   const machineryPageCount = Math.max(1, Math.ceil(filteredMachinery.length / machinePageSize));
@@ -1008,6 +1026,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
     if (index < 0) return;
     setMachineSearch("");
     setMachineStatus("all");
+    setMachineView("all");
     setMachinePage(Math.floor(index / machinePageSize));
     setExpandedRow(rowNumber);
     scrollToRow.current = rowNumber;
@@ -1044,8 +1063,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
           <input key={inputKey} type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" disabled={locked}
           onChange={(event) => {
             setFile(event.target.files?.[0] || null); setRegister(null); setPreview(null); setRows([]); setDecisions({});
-            setReviewSummary({ rows: [] }); setSheetReviewed(false); setMachineReviewed(false);
-            setNumericGroupReviewed(false);
+            setReviewSummary({ rows: [] }); setSheetReviewed(false);
             setEntityPlan({ regions: [], suppliers: [], plant_types: [] });
             setAuditReconciliation({ regions: [], suppliers: [], plant_types: [] });
             setMessage(""); setReport(null);
@@ -1067,11 +1085,11 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
       {register && stage === 2 && <><p className="plant-import-eyebrow">STEP 2 OF 4</p>
         <p>Some columns need your review before continuing.</p>
         <ColumnMappingEditor file={file} register={register} mapping={mapping} sheetReviewed={sheetReviewed}
-          machineReviewed={machineReviewed} disabled={locked} onApply={openReconciliation} onBack={() => setStage(1)} /></>}
+          disabled={locked} onApply={openReconciliation} onBack={() => setStage(1)} /></>}
       {register && stage === 3 && <>
         <details className="plant-import-help"><summary>Review or change column mapping</summary>
           <ColumnMappingEditor file={file} register={register} mapping={mapping} sheetReviewed={sheetReviewed}
-            machineReviewed={machineReviewed} disabled={locked} hasPreviousReview onApply={openReconciliation} />
+            disabled={locked} hasPreviousReview onApply={openReconciliation} />
         </details>
         <EntityReconciliation key={`${register.sheet.name}:${JSON.stringify(mapping)}`} plan={entityPlan} options={{ divisions, suppliers, plantTypes }}
           onChange={changeEntityDecision} onApply={previewMapped} onBack={() => setStage(1)}
@@ -1080,11 +1098,14 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
       {preview && (stage === 4 || stage === 5) && (
         <div>
           {stage === 4 && <><p className="plant-import-eyebrow">STEP 3 OF 4</p><h4>Review machinery</h4>
-          <div className="plant-import-stats"><div><span>Total records</span><strong>{preview.length}</strong></div>
-            <div><span>Selected records</span><strong>{selected.length}</strong></div>
-            <div><span>Outstanding review decisions</span><strong>{issueDecisionCount}</strong></div>
-            <div><span>Records affected</span><strong>{affectedCount}</strong></div></div>
-          <p className="plant-import-count-note">Numeric IDs count as one group decision; other issues count once per record and category. A record can have more than one issue.</p>
+          <div className="plant-import-summary-grid">
+            {[["Total machinery", preview.length, "all"], ["Ready to import", selected.filter((row) => !issueNumbers.has(row.row_number)).length, "ready"],
+              ["New machinery", summary.created, "new"], ["Existing machinery updated", summary.updated, "updated"],
+              ["Decisions required", issueDecisionCount, "attention"], ["Excluded machinery", excludedCount, "excluded"]].map(([label, count, filter]) =>
+              <button type="button" className="plant-import-stat-button" key={filter} onClick={() => { setMachineView(filter); setMachineStatus("all"); setMachinePage(0); }}>
+                <span>{label}</span><strong>{count}</strong></button>)}
+          </div>
+          <p className="plant-import-count-note">{issueNumbers.size} {issueNumbers.size === 1 ? "record is" : "records are"} affected. A record can need more than one decision.</p>
           <details className="plant-import-help"><summary>How machinery review works</summary>
             <p>Existing records are excluded by default. Choose which fields to update; existing values cannot be replaced with blanks. Existing Asset IDs and division assignments are retained.</p></details></>}
           {stage === 5 && <><p className="plant-import-eyebrow">STEP 4 OF 4</p><h4>Confirm import</h4>
@@ -1092,6 +1113,7 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
             <h5 style={{ marginTop: 0 }}>Final confirmation summary</h5>
             <div className="plant-import-summary-grid">
               {[["New machinery", summary.created], ["Existing machinery updated", summary.updated],
+                ["Automatically generated Asset IDs", selected.filter((row) => sourceByNumber.get(row.row_number)?.asset_id_generated).length],
                 ["New regions", uniqueProposed.filter((item) => item.kind === "regions").length],
                 ["New suppliers", uniqueProposed.filter((item) => item.kind === "suppliers").length],
                 ["New plant types", uniqueProposed.filter((item) => item.kind === "plant_types").length],
@@ -1099,10 +1121,13 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
                 ["Excluded records", summary.excluded]].map(([label, count]) =>
                 <div key={label}><span>{label}</span><strong>{count}</strong></div>)}
             </div>
+            {issueDecisionCount > 0 && <p>{issueDecisionCount} {issueDecisionCount === 1 ? "decision is" : "decisions are"} outstanding across {issueNumbers.size} {issueNumbers.size === 1 ? "record" : "records"}.{" "}
+              <button type="button" className="plant-btn plant-btn-link" onClick={() => { setMachineView("attention"); setMachinePage(0); setStage(4); }}>Review outstanding issues</button></p>}
             {uniqueProposed.length > 0 && <details><summary>View new regions, suppliers and plant types</summary>
               <ul>{uniqueProposed.map((item) => <li key={`${item.kind}-${item.name}`}>{entityLabels[item.kind]}: {item.name}</li>)}</ul></details>}
             {summary.excluded > 0 && <details><summary>View excluded records and reasons</summary>
-              <ul>{preview.filter((row) => excluded(row) || !decisions[row.row_number]?.enabled).map((row) =>
+              <ul>{preview.filter((row) => decisions[row.row_number]?.excluded || excluded(row) ||
+                (!decisions[row.row_number]?.enabled && !isUnchangedExisting(row))).map((row) =>
                 <li key={row.row_number}>Excel row {row.row_number}: {sourceByNumber.get(row.row_number)?.original_asset_code || "(missing Asset ID)"} — {exclusionReasons(row, decisions[row.row_number]).join("; ")}{" "}
                   <StatusBadge status="Excluded" />{" "}
                   <button type="button" className="plant-btn plant-btn-link" disabled={locked} onClick={() => reviewRow(row.row_number)}>Review record</button></li>)}</ul>
@@ -1112,39 +1137,27 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
             {uniqueProposed.some((item) => item.kind === "regions") && <p>New divisions do not automatically receive notification administrators; assign them separately if alerts are required.</p>}
           </section>
           <div className="plant-import-footer"><button type="button" className="plant-btn plant-btn-secondary" disabled={busy} onClick={() => setStage(4)}>Back to machinery</button>
-            <button type="button" className="plant-btn plant-btn-primary" disabled={busy} onClick={confirmImport}>{pending ? "Retry same confirmation" : `Confirm review (${selected.length} selected)`}</button></div></>}
+            <button type="button" className="plant-btn plant-btn-primary" disabled={busy || (!pending && selected.some((row) => issueNumbers.has(row.row_number)))} onClick={confirmImport}>{pending ? "Retry same confirmation" : `Confirm review (${selected.length} selected)`}</button></div></>}
           {stage === 4 && <><h5 className="plant-import-issues-heading">Outstanding actions</h5>
           <details className="plant-issue-group">
-            <summary>Numeric Asset IDs requiring acceptance ({groupedNumericIds.length}) <StatusBadge status={groupedNumericIds.length ? "Needs review" : "Ready"} /></summary>
-            {groupedNumericIds.length > 0 ? <>
-            <p>These values can be represented as decimal text within Excel's 15-significant-digit precision limit. Compare every displayed value with the source register: Excel may already have removed leading zeros. Uncertain or over-precision values remain for individual correction.</p>
-            <ul>{groupedNumericIds.map((item) => <li key={item.row_number}>Excel row {item.row_number}: <code>{item.value}</code></li>)}</ul>
-            <label><input type="checkbox" checked={numericGroupReviewed} disabled={locked}
-              onChange={(event) => setNumericGroupReviewed(event.target.checked)} />
-              I checked these displayed values against the register and accept them as shown.</label>{" "}
-            <button type="button" style={buttonStyle} disabled={locked || !numericGroupReviewed}
-              onClick={acceptGroupedNumericIdentifiers}>Accept displayed numeric IDs and refresh preview</button>
-            </> : <p>None outstanding.</p>}
+            <summary>Automatically converted numeric identifiers ({convertedIdentifiers.length}) <StatusBadge status="Accepted" /></summary>
+            <p>These values were converted to text as shown. Excel may already have removed leading zeros or formatting; check the original if needed.</p>
+            <ul>{convertedIdentifiers.map((item) => <li key={`${item.row_number}-${item.field}`}>Excel row {item.row_number}: {item.field === "asset_code" ? "Asset ID" : "Machine identifier"} <code>{item.value}</code></li>)}</ul>
           </details>
-          <details className="plant-issue-group">
-            <summary>Potential serial numbers ({groupedSerialRows.length}) <StatusBadge status={groupedSerialRows.length ? "Needs review" : "Ready"} /></summary>
-            {groupedSerialRows.length > 0 ? <>
-            <p>Choose the correct destination for each value. Existing serial numbers will not be overwritten.</p>
-              <div className="plant-import-table-wrap"><table className="plant-import-table"><thead><tr><th>Excel row</th><th>Machine value</th><th>Destination</th></tr></thead>
-                <tbody>{groupedSerialRows.map((row) => <tr key={row.row_number}><td>{row.row_number}</td><td>{row.machine_reg}</td>
-                  <td><select aria-label={`Machine value destination for row ${row.row_number}`} value={serialChoices[row.row_number] || ""}
-                    onChange={(event) => setSerialChoices((previous) => ({ ...previous, [row.row_number]: event.target.value }))}>
-                    <option value="">Review later</option><option value="registration">Machine registration</option>
-                    <option value="serial" disabled={!!row.serial_number}>Serial number{row.serial_number ? " (already populated)" : ""}</option>
-                  </select></td></tr>)}</tbody></table></div>
-              <button type="button" className="plant-btn plant-btn-secondary" disabled={locked} onClick={applySerialChoices}>Apply selected destinations</button>
-            </> : <p>None outstanding.</p>}
+          <details className="plant-issue-group" open={issues.missing.length > 0}>
+            <summary>Missing Asset IDs ({issues.missing.length}) <StatusBadge status={issues.missing.length ? "Error" : "Ready"} /></summary>
+            {issues.missing.length > 1 && <button type="button" className="plant-btn plant-btn-secondary" disabled={locked}
+              onClick={() => generateAssetIds(issues.missing.map((row) => row.row_number))}>Generate all missing Asset IDs</button>}
+            {issues.missing.map((row) => <MissingAssetId key={row.row_number} row={row} source={sourceByNumber.get(row.row_number)} disabled={locked}
+              onSave={(value) => setAssetId(row.row_number, value)} onGenerate={() => generateAssetIds([row.row_number])}
+              onExclude={() => setDecision(row.row_number, { enabled: false, excluded: true })} />)}
+            {!issues.missing.length && <p>None outstanding.</p>}
           </details>
-          {[["missing", "Missing Asset IDs"], ["duplicates", "Duplicate or conflicting records"], ["other", "Other validation issues"]].map(([kind, label]) =>
+          {[["numeric", "Identifiers needing correction"], ["duplicates", "Duplicate or conflicting records"], ["other", "Other validation issues"]].map(([kind, label]) =>
             <details className="plant-issue-group" key={kind}>
-              <summary>{label} ({issues[kind].length}) <StatusBadge status={issues[kind].length ? (kind === "duplicates" ? "Needs review" : "Error") : "Ready"} /></summary>
+              <summary>{label} ({issues[kind].length}) <StatusBadge status={issues[kind].length ? (kind === "duplicates" ? "Requires review" : "Error") : "Ready"} /></summary>
               {issues[kind].length ? <ul>{issues[kind].map((row) => <li key={row.row_number}>
-                Excel row {row.row_number}: {sourceByNumber.get(row.row_number)?.original_asset_code || "(missing Asset ID)"}{" "}
+                Excel row {row.row_number}: {sourceByNumber.get(row.row_number)?.original_asset_code || "(missing Asset ID)"} — {[...row.errors, ...row.warnings].join("; ") || "Check the possible match."}{" "}
                 <button type="button" className="plant-btn plant-btn-link" onClick={() => reviewRow(row.row_number)}>Review record</button>
               </li>)}</ul> : <p>None outstanding.</p>}
             </details>)}
@@ -1152,7 +1165,12 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
           <div className="plant-import-filters">
             <label>Search machinery<input type="search" placeholder="Search records" value={machineSearch} onChange={(event) => { setMachineSearch(event.target.value); setMachinePage(0); }} /></label>
             <label>Machinery status<select value={machineStatus} onChange={(event) => { setMachineStatus(event.target.value); setMachinePage(0); }}>
-              <option value="all">All statuses</option>{["Ready", "Needs review", "Error", "Skipped"].map((status) => <option key={status}>{status}</option>)}
+              <option value="all">All statuses</option>{["Ready", "Requires review", "Error", "Skipped"].map((status) => <option key={status}>{status}</option>)}
+            </select></label>
+            <label>View<select value={machineView} onChange={(event) => { setMachineView(event.target.value); setMachinePage(0); }}>
+              <option value="attention">Decisions required</option><option value="all">All machinery</option>
+              <option value="ready">Ready to import</option><option value="new">New machinery</option>
+              <option value="updated">Existing machinery</option><option value="excluded">Excluded machinery</option>
             </select></label>
           </div>
           {filteredMachinery.slice(currentMachinePage * machinePageSize, (currentMachinePage + 1) * machinePageSize).map((row) => {
@@ -1167,20 +1185,30 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
                   if (event.currentTarget.open) setExpandedRow(row.row_number);
                   else setExpandedRow((current) => current === row.row_number ? null : current);
                 }}>
-                <summary><strong>Excel row {row.row_number}: {source?.original_asset_code || "(missing Asset ID)"}{source?.original_asset_code !== row.asset_code ? ` → comparing ${row.asset_code}` : ""}</strong>
+                <summary><strong>Excel row {row.row_number}: {row.asset_code || "(missing Asset ID)"}{source?.asset_id_generated ? " (generated)" : ""}</strong>
                   <StatusBadge status={machineryStatus(row, decision, reviewedConflicts[row.row_number])} /></summary>
-                <p>{row.existing ? (existing?.is_active ? "Existing machinery" : "Existing inactive machinery: excluded") : "New machinery"}{row.duplicate ? "; duplicate Asset ID in workbook" : ""}{row.errors.length ? `; ${row.errors.join("; ")}` : ""}{row.warnings.length ? `; ${row.warnings.join("; ")}` : ""}</p>
+                <dl className="plant-machinery-details">
+                  {[["Asset ID", row.asset_code], ["Plant description", row.description],
+                    ["Machine Reg / Serial Number", row.machine_identifier], ["Serial number", row.serial_number],
+                    ["Machine registration", row.machine_reg], ["Supplier", row.supplier], ["Plant type", row.plant_type],
+                    ["Division(s)", row.division_names.join(", ")],
+                    ["Proposed action", decision.excluded ? "Excluded" : row.existing ? (decision.enabled ? "Update existing" : "Unchanged") : decision.enabled ? "Create new" : "Not selected"],
+                    ["Reason for review", [...row.errors, ...row.warnings, ...(row.duplicate ? ["Duplicate Asset ID in workbook"] : [])].join("; ")]]
+                    .map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value || "—"}</dd></div>)}
+                </dl>
                 {hasInvalidEdit(row, decision) && <p className="plant-import-error">A populated field cannot be replaced with a blank value. Retain it or enter a replacement.</p>}
                 {excluded(row) && source && <ReviewInputErrors key={row.row_number} source={source} disabled={locked} onReview={(values) => reviewInput(row.row_number, values)} />}
+                {decision.excluded && <button type="button" className="plant-btn plant-btn-secondary" disabled={locked}
+                  onClick={() => setDecision(row.row_number, { excluded: false })}>Undo exclusion</button>}
                 {matches.length > 0 && <div>
                   <p>Possible matching machinery or spelling mistake. Check carefully before creating a new record or selecting one to compare. Changed rows will need reviewing again.</p>
                   {matches.map((asset) => <button key={asset.id} type="button" disabled={locked} style={{ ...buttonStyle, marginRight: 8, marginBottom: 6 }} onClick={() => compareCandidate(row.row_number, asset.asset_code)}>Compare with {asset.asset_code} — {asset.display_name}</button>)}
                 </div>}
-                {row.warnings.some((warning) => /^Potential duplicate (serial number|registration)/i.test(warning)) &&
+                {row.warnings.some((warning) => /^Potential duplicate (serial number|registration|machine identifier)/i.test(warning)) &&
                   <label><input type="checkbox" checked={!!reviewedConflicts[row.row_number]} disabled={locked}
                     onChange={(event) => setReviewedConflicts((previous) => ({ ...previous, [row.row_number]: event.target.checked }))} />
-                    I reviewed the potential duplicate serial number or registration (review indicator only).</label>}
-                {!excluded(row) && <label><input type="checkbox" checked={decision.enabled} disabled={locked} onChange={(event) => setDecision(row.row_number, { enabled: event.target.checked })} /> {row.existing ? "Include this existing record in reconciliation" : "Create this new machinery"}</label>}
+                    I reviewed the potential duplicate identifier.</label>}
+                {!excluded(row) && <label><input type="checkbox" checked={decision.enabled} disabled={locked} onChange={(event) => setDecision(row.row_number, { enabled: event.target.checked, excluded: !event.target.checked })} /> {row.existing ? "Include this existing record in reconciliation" : "Create this new machinery"}</label>}
                 {existing?.is_active && (
                   <div style={{ overflowX: "auto", marginTop: 10 }}>
                     <p>Existing Asset ID: <strong>{existing.asset_code}</strong>. It remains unchanged to protect historical relationships.</p>
@@ -1208,11 +1236,6 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
                     <label><input type="checkbox" checked={decision.add_divisions} disabled={!decision.enabled || !newDivisions.length || locked} onChange={(event) => setDecision(row.row_number, { add_divisions: event.target.checked })} /> Add the additional divisions; retain all existing assignments</label>
                   </div>
                 )}
-                {!row.existing && <p>
-                  Description: {row.description || row.asset_code}{" | "}Serial number: {row.serial_number || "(blank)"}
-                  {" | "}Machine registration: {row.machine_reg || "(blank)"}{" | "}Supplier: {row.supplier || "(blank)"}
-                  {" | "}Plant type: {row.plant_type || "(blank)"}{" | "}Proposed divisions: {row.division_names.join(", ") || "(none)"}
-                </p>}
               </details>
             );
           })}
@@ -1227,7 +1250,9 @@ export default function PlantBulkImport({ onImported, withAuthRetry, divisions, 
             <button type="button" className="plant-btn plant-btn-secondary" disabled={busy || !preview.some(excluded)} onClick={downloadErrors}>Download errors</button></div>
             <button type="button" className="plant-btn plant-btn-primary" disabled={busy} onClick={() => {
               const invalid = preview.find((row) => hasInvalidEdit(row, decisions[row.row_number]));
-              if (invalid) {
+              if (issues.missing.length) {
+                setMessage("Enter, generate or exclude each missing Asset ID before continuing.");
+              } else if (invalid) {
                 setMessage("A populated field cannot be replaced with a blank value. Retain it or enter a replacement.");
                 reviewRow(invalid.row_number);
               } else { setMessage(""); setStage(5); }
