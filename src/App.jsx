@@ -9,6 +9,8 @@ import {
 import { useMaintenanceStatus } from "./useMaintenanceStatus";
 import { shouldShowMaintenance } from "./maintenanceStatus";
 import PlantManagementView from "./PlantManagementView";
+import UserManagementView from "./UserManagementView";
+import { driveFolderId } from "./regionalRoutingHelpers";
 import { getDivisionBadgeStyle, loadPlantPages } from "./plantManagementHelpers";
 import { normalizePlantTypeName } from "./plantImportWorkbook";
 import { PlantImportValidationError, plantImportErrorMessage } from "./plantImportErrors";
@@ -1357,12 +1359,15 @@ function ActionTaskPage({ activeTab }) {
    =========================== */
 
 function UserManagementPage() {
-  const [newUserEmail, setNewUserEmail] = useState("");
-  const [newUserRole, setNewUserRole] = useState("user");
-  const [availableDivisions, setAvailableDivisions] = useState(DEFAULT_DIVISIONS);
-  const [selectedDivisions, setSelectedDivisions] = useState(["Sitebatch"]);
-  const [includeOtherDivision, setIncludeOtherDivision] = useState(false);
-  const [otherDivisionName, setOtherDivisionName] = useState("");
+  const [availableDivisions, setAvailableDivisions] = useState([]);
+  const [divisionRecords, setDivisionRecords] = useState([]);
+  const [recipientRows, setRecipientRows] = useState([]);
+  const [recipientLoadError, setRecipientLoadError] = useState("Regional recipient configuration has not been loaded.");
+  const [notificationReviews, setNotificationReviews] = useState([]);
+  const [driveRows, setDriveRows] = useState([]);
+  const [driveSettings, setDriveSettings] = useState([]);
+  const [driveLoadError, setDriveLoadError] = useState("Regional Drive configuration has not been loaded.");
+  const [divisionLoadError, setDivisionLoadError] = useState("");
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState("");
   
@@ -1371,19 +1376,13 @@ function UserManagementPage() {
   const [userRoles, setUserRoles] = useState({});
   const [loadingUsers, setLoadingUsers] = useState(false);
   const [userLoadError, setUserLoadError] = useState("");
-  const [searchText, setSearchText] = useState("");
   const [deletingUserId, setDeletingUserId] = useState(null);
   const [resendingInviteUserId, setResendingInviteUserId] = useState(null);
   const [invitingContractsUserId, setInvitingContractsUserId] = useState(null);
-  const [editingUserId, setEditingUserId] = useState(null);
-  const [editSelectedDivisions, setEditSelectedDivisions] = useState([]);
-  const [editIncludeOtherDivision, setEditIncludeOtherDivision] = useState(false);
-  const [editOtherDivisionName, setEditOtherDivisionName] = useState("");
   const [savingUserDivisionsId, setSavingUserDivisionsId] = useState(null);
   const [lastUsersSync, setLastUsersSync] = useState(null);
   const loadingUsersRef = useRef(false);
   const usersRequestIdRef = useRef(0);
-  const usersTimeoutRef = useRef(null);
   const [usersStale, setUsersStale] = useState(false);
   const isLocalhost =
     window.location.hostname === "localhost" ||
@@ -1393,78 +1392,144 @@ function UserManagementPage() {
     : window.location.origin;
   const inviteRedirectTo = `${adminRedirectBase}/reset?from=invite`;
 
-  async function loadAvailableDivisions({ force = false } = {}) {
+  async function loadAvailableDivisions() {
     try {
-      if (!force) {
-        const cachedDivisions = readCache(CACHE_KEYS.divisions);
-        if (cachedDivisions && cachedDivisions.length > 0) {
-          setAvailableDivisions(cachedDivisions);
-        }
-      }
-
-      const { data, error } = await withAuthRetry(() =>
+      const data = await loadPlantPages(withAuthRetry, () =>
         supabase
           .from("divisions")
-          .select("name")
-          .order("name", { ascending: true })
+          .select("id, name")
+          .order("name", { ascending: true }).order("id")
       );
-
-      if (error) {
-        throw error;
-      }
 
       const dbDivisionNames = (data || [])
         .map((row) => (row.name || "").trim())
         .filter((name) => name.length > 0);
 
-      const merged = Array.from(
-        new Set([...DEFAULT_DIVISIONS, ...dbDivisionNames])
-      ).sort((a, b) => a.localeCompare(b));
+      const merged = Array.from(new Set(dbDivisionNames)).sort((a, b) => a.localeCompare(b));
 
       setAvailableDivisions(merged);
+      setDivisionRecords(data.map((row) => ({ ...row, name: (row.name || "").trim() })));
+      setDivisionLoadError("");
       writeCache(CACHE_KEYS.divisions, merged);
     } catch (err) {
-      console.warn("Could not load divisions, using defaults:", err?.message || err);
-      setAvailableDivisions((prev) =>
-        prev && prev.length > 0
-          ? prev
-          : DEFAULT_DIVISIONS
-      );
+      console.warn("Could not load divisions:", err);
+      setDivisionLoadError("Regions could not be refreshed. The displayed list may be incomplete; refresh before changing assignments.");
     }
   }
 
-  function toggleDivision(divisionName) {
-    setSelectedDivisions((prev) => {
-      if (prev.includes(divisionName)) {
-        return prev.filter((name) => name !== divisionName);
-      }
-      return [...prev, divisionName];
-    });
+  async function loadRegionalNotifications() {
+    try {
+      const recipients = await loadPlantPages(withAuthRetry, () => supabase
+        .from("regional_notification_recipients").select("id, division_id, user_id, email").order("id"));
+      const deliveries = await loadPlantPages(withAuthRetry, () => supabase
+        .from("regional_notification_deliveries").select("request_id, email, state, claimed_at")
+        .in("state", ["unknown", "sending"]).order("request_id").order("email"));
+      const events = await loadPlantPages(withAuthRetry, () => supabase
+        .from("regional_notification_events").select("request_id, defect_id, division_id").order("request_id"));
+      const byRequest = new Map(events.map((event) => [event.request_id, event]));
+      setRecipientRows(recipients);
+      setNotificationReviews(deliveries.filter((row) => row.state === "unknown" ||
+        (row.state === "sending" && Date.now() - Date.parse(row.claimed_at) >= 15 * 60 * 1000))
+        .map((row) => ({ ...row, event: byRequest.get(row.request_id) || null })));
+      setRecipientLoadError("");
+    } catch (error) {
+      console.error("Could not load regional notifications:", error);
+      setRecipientLoadError("Regional recipient configuration is unavailable. Refresh before making changes.");
+    }
   }
 
-  function toggleEditDivision(divisionName) {
-    setEditSelectedDivisions((prev) => {
-      if (prev.includes(divisionName)) {
-        return prev.filter((name) => name !== divisionName);
-      }
-      return [...prev, divisionName];
-    });
+  async function loadRegionalDrive() {
+    try {
+      const rows = await loadPlantPages(withAuthRetry, () => supabase.from("regional_drive_destinations")
+        .select("id,division_id,name,folder_id,uses_existing_global").order("id"));
+      const settings = await loadPlantPages(withAuthRetry, () => supabase.from("regional_drive_settings")
+        .select("division_id,use_global_fallback").order("division_id"));
+      setDriveRows(rows);
+      setDriveSettings(settings);
+      setDriveLoadError("");
+    } catch (error) {
+      console.error("Could not load regional Drive configuration:", error);
+      setDriveLoadError("Regional Drive configuration is unavailable. Refresh before making changes.");
+    }
   }
 
-  function startEditUserDivisions(user) {
-    const divisions = Array.isArray(user?.divisions) ? user.divisions : [];
-    setEditingUserId(user.id);
-    setEditSelectedDivisions(divisions);
-    setEditIncludeOtherDivision(false);
-    setEditOtherDivisionName("");
-    setMessage("");
+  async function saveRegionalDrive(regionName, items, fallback, expectedIds, expectedFallback) {
+    const region = divisionRecords.find((row) => row.name === regionName);
+    if (!region || driveLoadError) return false;
+    try {
+      const { error } = await supabase.rpc("save_regional_drive_configuration", {
+        p_division_id: region.id, p_destinations: items.map((item) => ({
+          name: item.name.trim(), global: !!item.global,
+          folder_id: item.global ? null : driveFolderId(item.folder),
+        })), p_fallback: fallback, p_expected_ids: expectedIds, p_expected_fallback: expectedFallback,
+      });
+      if (error) throw error;
+      await loadRegionalDrive();
+      return true;
+    } catch (error) {
+      console.error("Could not save regional Drive configuration:", error);
+      return false;
+    }
   }
 
-  function cancelEditUserDivisions() {
-    setEditingUserId(null);
-    setEditSelectedDivisions([]);
-    setEditIncludeOtherDivision(false);
-    setEditOtherDivisionName("");
+  async function validateDriveFolder(item) {
+    try {
+      const { data, error } = await supabase.functions.invoke("upload-drive", {
+        body: { action: "validate", global: !!item.global, folderId: item.global ? null : driveFolderId(item.folder) },
+      });
+      if (error || !data?.success || typeof data.folderId !== "string") throw error || new Error("Folder validation failed");
+      return data.folderId;
+    } catch (error) {
+      console.error("Could not validate Drive folder:", error);
+      return null;
+    }
+  }
+
+  async function saveRegionalRecipients(regionName, recipients, confirmEmpty, expectedIds) {
+    const region = divisionRecords.find((row) => row.name === regionName);
+    if (!region || recipientLoadError) return false;
+    const payload = recipients.map((item) => item.userId ? { user_id: item.userId } : { email: item.email });
+    try {
+      const { error } = await supabase.rpc("save_regional_notification_recipients", {
+        p_division_id: region.id, p_recipients: payload, p_confirm_empty: confirmEmpty, p_expected_ids: expectedIds,
+      });
+      if (error) throw error;
+      await loadRegionalNotifications();
+      return true;
+    } catch (error) {
+      console.error("Could not save regional recipients:", error);
+      return false;
+    }
+  }
+
+  async function reviewNotification(row, action, note) {
+    try {
+      const { data, error } = await supabase.functions.invoke("review-regional-notification", {
+        body: { requestId: row.request_id, email: row.email, action, verified: true, note },
+      });
+      if (error || !data?.success) throw error || new Error("Review failed");
+      await loadRegionalNotifications();
+      return true;
+    } catch (error) {
+      console.error("Could not review notification delivery:", error);
+      await loadRegionalNotifications();
+      return false;
+    }
+  }
+
+  async function sendRegionalTest(regionName) {
+    const region = divisionRecords.find((row) => row.name === regionName);
+    if (!region || recipientLoadError) return null;
+    try {
+      const { data, error } = await supabase.functions.invoke("test-regional-notification", {
+        body: { divisionId: region.id, confirmed: true },
+      });
+      if (error || !data || typeof data.sent !== "number" || !Array.isArray(data.uncertain)) throw error || new Error("Invalid test result");
+      return data;
+    } catch (error) {
+      console.error("Could not confirm regional test notification:", error);
+      return null;
+    }
   }
 
   async function resolveDivisionIdsByNames(divisionNames) {
@@ -1523,7 +1588,7 @@ function UserManagementPage() {
     return divisionIds;
   }
 
-  async function saveUserDivisions(user) {
+  async function saveUserDivisions(user, values) {
     if (!user?.id) {
       return;
     }
@@ -1532,49 +1597,26 @@ function UserManagementPage() {
     setMessage("");
 
     try {
-      const trimmedOther = editOtherDivisionName.trim();
-      const selectedNames = editSelectedDivisions
+      const trimmedOther = values.other.trim();
+      const selectedNames = values.divisions
         .map((name) => name.trim())
         .filter((name) => name.length > 0);
-      const combinedNames = editIncludeOtherDivision && trimmedOther
+      const combinedNames = trimmedOther
         ? [...selectedNames, trimmedOther]
         : selectedNames;
 
-      if (combinedNames.length === 0) {
+      if (!values.allRegions && combinedNames.length === 0) {
         throw new Error("Select at least one division or enter an Other division.");
-      }
-
-      if (editIncludeOtherDivision && !trimmedOther) {
-        throw new Error("Please enter a name for Other division.");
       }
 
       const divisionIds = await resolveDivisionIdsByNames(combinedNames);
 
-      const { error: deleteError } = await withAuthRetry(() =>
-        supabase
-          .from("user_divisions")
-          .delete()
-          .eq("user_id", user.id)
-      );
-
-      if (deleteError) {
-        throw deleteError;
-      }
-
-      const { error: insertError } = await withAuthRetry(() =>
-        supabase
-          .from("user_divisions")
-          .insert(
-            divisionIds.map((divisionId) => ({
-              user_id: user.id,
-              division_id: divisionId,
-            }))
-          )
-      );
-
-      if (insertError) {
-        throw insertError;
-      }
+      const { error: assignmentError } = await supabase.rpc("set_user_regional_access", {
+        p_user_id: user.id,
+        p_division_ids: divisionIds,
+        p_all_divisions: values.allRegions,
+      });
+      if (assignmentError) throw assignmentError;
 
       let contractsSyncWarning = "";
       if (user?.contracts_linked && user?.email) {
@@ -1591,21 +1633,22 @@ function UserManagementPage() {
         );
 
         if (syncError) {
-          contractsSyncWarning = ` Contracts sync failed: ${syncError.message}`;
+          console.error("Contracts region sync failed:", syncError);
+          contractsSyncWarning = " Contracts sync failed; check the user's access in Contracts.";
         } else if (!syncData?.success) {
-          const warningText = Array.isArray(syncData?.warnings) && syncData.warnings.length
-            ? syncData.warnings.join(" | ")
-            : syncData?.error || "unknown sync error";
-          contractsSyncWarning = ` Contracts sync failed: ${warningText}`;
+          console.error("Contracts region sync failed:", syncData?.error);
+          contractsSyncWarning = " Contracts sync failed; check the user's access in Contracts.";
         }
       }
 
       setMessage(`Updated divisions for ${user.email}.${contractsSyncWarning}`);
-      cancelEditUserDivisions();
       await loadAvailableDivisions({ force: true });
       await loadAllUsers({ force: true });
+      return true;
     } catch (err) {
-      setMessage(`Error updating divisions: ${err.message}`);
+      console.error("Error updating divisions:", err);
+      setMessage("Could not confirm the regional access update. Refresh and check the user's access before trying again.");
+      return false;
     } finally {
       setSavingUserDivisionsId(null);
     }
@@ -1684,6 +1727,8 @@ function UserManagementPage() {
         void resumeSessionIfNeeded();
         loadAvailableDivisions({ force: true });
         loadAllUsers({ force: true });
+        loadRegionalNotifications();
+        loadRegionalDrive();
       },
       () => {
         usersRequestIdRef.current += 1;
@@ -1694,10 +1739,6 @@ function UserManagementPage() {
 
     return cleanup;
   }, []);
-
-  const filteredUsers = allUsers.filter(user => 
-    user.email.toLowerCase().includes(searchText.toLowerCase())
-  );
 
   async function handleDeleteUser(user) {
     if (!user?.id) return;
@@ -1715,44 +1756,41 @@ function UserManagementPage() {
       await loadAllUsers();
     } catch (err) {
       console.error("Delete user error:", err);
-      setMessage(`Error deleting user: ${err.message}`);
+      setMessage("Could not confirm the user was deleted. Refresh and check before trying again.");
     } finally {
       setDeletingUserId(null);
     }
   }
 
-  async function createUser() {
-    if (!newUserEmail.trim()) {
+  async function createUser(values) {
+    if (!values.email.trim()) {
       setMessage("Email is required");
-      return;
+      return false;
     }
 
     setLoading(true);
     setMessage("");
 
     try {
-      const trimmedOtherDivision = otherDivisionName.trim();
-      const divisionNames = selectedDivisions
+      const trimmedOtherDivision = values.other.trim();
+      const divisionNames = values.divisions
         .map((name) => name.trim())
         .filter((name) => name.length > 0);
 
-      if (divisionNames.length === 0 && !trimmedOtherDivision) {
+      if (!values.allRegions && divisionNames.length === 0 && !trimmedOtherDivision) {
         throw new Error("Select at least one division or enter an Other division.");
-      }
-
-      if (includeOtherDivision && !trimmedOtherDivision) {
-        throw new Error("Please enter a name for Other division.");
       }
 
       // Call Supabase Edge Function to create user with proper permissions
       const redirectTo = inviteRedirectTo;
       const { data, error } = await supabase.functions.invoke("create-user", {
         body: {
-          email: newUserEmail,
-          role: newUserRole,
+          email: values.email,
+          role: values.role,
           redirectTo,
           divisions: divisionNames,
-          otherDivisionName: includeOtherDivision ? trimmedOtherDivision : "",
+          otherDivisionName: trimmedOtherDivision,
+          allRegions: values.allRegions,
         },
       });
 
@@ -1763,19 +1801,19 @@ function UserManagementPage() {
       if (!data.success) {
         throw new Error(data.error || 'Failed to create user');
       }
+      if (values.allRegions && data.user?.all_regions !== true) {
+        throw new Error("All-region access was not confirmed");
+      }
 
-      setMessage(`User created successfully. An email invite was sent to ${newUserEmail}.`);
+      setMessage(`User created successfully. An email invite was sent to ${values.email}.`);
       await loadAllUsers();
       setTimeout(() => setMessage(""), 3000);
-      setNewUserEmail("");
-      setNewUserRole("user");
-      setSelectedDivisions(["Sitebatch"]);
-      setIncludeOtherDivision(false);
-      setOtherDivisionName("");
       await loadAvailableDivisions({ force: true });
+      return true;
     } catch (err) {
       console.error('Create user error:', err);
-      setMessage(`Error: ${err.message}`);
+      setMessage("Could not confirm the user was created. Refresh and check the user list before trying again.");
+      return false;
     } finally {
       setLoading(false);
     }
@@ -1810,7 +1848,8 @@ function UserManagementPage() {
       setMessage(`Invite re-sent to ${user.email}.`);
       await loadAllUsers({ force: true });
     } catch (err) {
-      setMessage(`Error re-sending invite: ${err.message}`);
+      console.error("Error re-sending invite:", err);
+      setMessage("Could not confirm the invite was sent. Check the user before trying again.");
     } finally {
       setResendingInviteUserId(null);
     }
@@ -1858,614 +1897,57 @@ function UserManagementPage() {
 
       await loadAllUsers({ force: true });
     } catch (err) {
-      setMessage(`Error inviting to contracts portal: ${err.message}`);
+      console.error("Error inviting to Contracts:", err);
+      setMessage("Could not confirm the Contracts invite was sent. Check the user before trying again.");
     } finally {
       setInvitingContractsUserId(null);
     }
   }
 
-  return (
-    <div style={{ padding: 30, maxWidth: 1400, margin: "0 auto" }}>
-      <h2 style={{ marginBottom: 20 }}>User Management</h2>
-      <p style={{ color: "#666", marginBottom: 30 }}>
-        Create new user accounts for the mobile app. Users receive an email to set their password.
-      </p>
+  const recipientsByRegion = Object.fromEntries(divisionRecords.map((division) => [
+    division.name,
+    recipientRows.filter((row) => row.division_id === division.id).map((row) => {
+      const user = allUsers.find((item) => item.id === row.user_id);
+      return { recordId: row.id, userId: row.user_id, email: row.email || user?.email || "", name: user?.name || user?.display_name || (row.user_id && !user ? "Account unavailable" : "") };
+    }),
+  ]));
+  const driveByRegion = Object.fromEntries(divisionRecords.map((division) => [
+    division.name, {
+      destinations: driveRows.filter((row) => row.division_id === division.id).map((row) => ({
+        key: row.id, recordId: row.id, name: row.name, folder: row.folder_id || "", global: row.uses_existing_global,
+      })),
+      fallback: driveSettings.find((row) => row.division_id === division.id)?.use_global_fallback === true,
+    },
+  ]));
 
-      <div style={{ display: "flex", gap: 40, alignItems: "flex-start" }}>
-        {/* Left Column - Create User Form */}
-        <div style={{ flex: "0 0 500px" }}>
-          <div style={{ marginBottom: 15 }}>
-            <label style={{ display: "block", marginBottom: 5, fontWeight: 600 }}>
-              Email
-            </label>
-            <input
-              type="email"
-              value={newUserEmail}
-              onChange={(e) => setNewUserEmail(e.target.value)}
-              placeholder="user@company.com"
-              name="new-user-email"
-              id="new-user-email"
-              autoComplete="email"
-              list="user-email-suggestions"
-              style={{
-                width: "100%",
-                padding: 10,
-                borderRadius: 6,
-                border: "1px solid #ddd",
-                fontSize: 16
-              }}
-            />
-            <datalist id="user-email-suggestions">
-              {allUsers.map((user) => (
-                <option key={user.id} value={user.email} />
-              ))}
-            </datalist>
-          </div>
-
-          <div style={{ marginBottom: 25 }}>
-            <label style={{ display: "block", marginBottom: 5, fontWeight: 600 }}>
-              Role
-            </label>
-            <select
-              value={newUserRole}
-              onChange={(e) => setNewUserRole(e.target.value)}
-              style={{
-                width: "100%",
-                padding: 10,
-                borderRadius: 6,
-                border: "1px solid #ddd",
-                fontSize: 16
-              }}
-            >
-              <option value="user">User (Mobile App Only)</option>
-              <option value="admin">Admin (Full Access)</option>
-            </select>
-          </div>
-
-          <div style={{ marginBottom: 25 }}>
-            <label style={{ display: "block", marginBottom: 8, fontWeight: 600 }}>
-              Divisions
-            </label>
-            <div
-              style={{
-                border: "1px solid #e5e7eb",
-                borderRadius: 8,
-                padding: 12,
-                display: "grid",
-                gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
-                gap: 8,
-              }}
-            >
-              {availableDivisions.map((divisionName) => (
-                <label
-                  key={divisionName}
-                  style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 14 }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={selectedDivisions.includes(divisionName)}
-                    onChange={() => toggleDivision(divisionName)}
-                  />
-                  <span>{divisionName}</span>
-                </label>
-              ))}
-              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 14 }}>
-                <input
-                  type="checkbox"
-                  checked={includeOtherDivision}
-                  onChange={(e) => setIncludeOtherDivision(e.target.checked)}
-                />
-                <span>Other</span>
-              </label>
-            </div>
-            {includeOtherDivision && (
-              <input
-                type="text"
-                value={otherDivisionName}
-                onChange={(e) => setOtherDivisionName(e.target.value)}
-                placeholder="Enter new division name"
-                style={{
-                  width: "100%",
-                  marginTop: 10,
-                  padding: 10,
-                  borderRadius: 6,
-                  border: "1px solid #ddd",
-                  fontSize: 14,
-                }}
-              />
-            )}
-          </div>
-
-          <div
-            style={{
-              marginBottom: 12,
-              fontSize: 12,
-              color: "#6b7280",
-              wordBreak: "break-all",
-            }}
-          >
-            Invite redirect: {inviteRedirectTo}
-          </div>
-
-          <button
-            onClick={createUser}
-            disabled={loading}
-            style={{
-              backgroundColor: "#22c55e",
-              color: "white",
-              padding: "12px 24px",
-              borderRadius: 6,
-              border: "none",
-              fontSize: 16,
-              fontWeight: 600,
-              cursor: loading ? "not-allowed" : "pointer",
-              opacity: loading ? 0.6 : 1,
-              width: "100%"
-            }}
-          >
-            {loading ? "Creating..." : "Create User"}
-          </button>
-
-          {message && (
-            <div
-              style={{
-                marginTop: 20,
-                padding: 12,
-                borderRadius: 6,
-                backgroundColor: message.startsWith("User created") ? "#dcfce7" : "#fee2e2",
-                color: message.startsWith("User created") ? "#166534" : "#991b1b",
-              }}
-            >
-              {message}
-            </div>
-          )}
-        </div>
-
-        {/* Right Column - Current Users and Roles */}
-        <div style={{ flex: 1 }}>
-          <div
-            style={{
-              width: "100%",
-              padding: "12px 16px",
-              backgroundColor: "#f3f4f6",
-              border: "1px solid #d1d5db",
-              borderRadius: 6,
-              fontSize: 16,
-              fontWeight: 600,
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-            }}
-          >
-            <span>Current Users and Roles ({allUsers.length})</span>
-            {lastUsersSync && (
-              <span style={{ fontSize: 12, color: "#6b7280", fontWeight: 500 }}>
-                Last synced: {formatDateTime(lastUsersSync)}
-              </span>
-            )}
-          </div>
-
-          <div style={{ marginTop: 20 }}>
-            {loadingUsers ? (
-              <p style={{ textAlign: "center", color: "#666" }}>
-                {allUsers.length ? "Refreshing users..." : "Loading users..."}
-              </p>
-            ) : (
-              <>
-                {usersStale && !userLoadError && (
-                  <div
-                    style={{
-                      marginBottom: 12,
-                      padding: 10,
-                      borderRadius: 6,
-                      backgroundColor: "#fff7ed",
-                      color: "#9a3412",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                    }}
-                  >
-                    <span>List may be out of date. Refresh to sync.</span>
-                    <button
-                      onClick={loadAllUsers}
-                      style={{
-                        border: "none",
-                        backgroundColor: "#9a3412",
-                        color: "#fff",
-                        padding: "6px 10px",
-                        borderRadius: 6,
-                        cursor: "pointer",
-                      }}
-                    >
-                      Refresh
-                    </button>
-                  </div>
-                )}
-                {userLoadError && (
-                  <div
-                    style={{
-                      marginBottom: 12,
-                      padding: 10,
-                      borderRadius: 6,
-                      backgroundColor: "#fee2e2",
-                      color: "#991b1b",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                    }}
-                  >
-                    <span>{userLoadError}</span>
-                    <button
-                      onClick={loadAllUsers}
-                      style={{
-                        border: "none",
-                        backgroundColor: "#991b1b",
-                        color: "#fff",
-                        padding: "6px 10px",
-                        borderRadius: 6,
-                        cursor: "pointer",
-                      }}
-                    >
-                      Retry
-                    </button>
-                  </div>
-                )}
-                {/* Search Box */}
-                <div style={{ marginBottom: 15 }}>
-                  <input
-                    type="text"
-                    placeholder="Search users by email..."
-                    value={searchText}
-                    onChange={(e) => setSearchText(e.target.value)}
-                    name="user-search-email"
-                    id="user-search-email"
-                    autoComplete="email"
-                    list="user-email-suggestions"
-                    style={{
-                      width: "100%",
-                      padding: 10,
-                      borderRadius: 6,
-                      border: "1px solid #ddd",
-                      fontSize: 14
-                    }}
-                  />
-                </div>
-
-                {/* Users List */}
-                {filteredUsers.length === 0 ? (
-                  <p style={{ textAlign: "center", color: "#666" }}>No users found</p>
-                ) : (
-                  <div style={{ 
-                    border: "1px solid #e5e7eb", 
-                    borderRadius: 6,
-                    maxHeight: 500,
-                    overflowY: "auto"
-                  }}>
-                    {filteredUsers.map((user, index) => {
-                      const role = userRoles[user.id] || "user";
-                      const status = user.status || "pending_setup";
-                      const divisions = Array.isArray(user.divisions)
-                        ? user.divisions
-                        : [];
-                      const statusLabel =
-                        status === "live"
-                          ? "LIVE"
-                          : status === "inactive"
-                            ? "INACTIVE"
-                          : status === "invite_expired"
-                            ? "INVITE EXPIRED"
-                            : "PENDING SETUP";
-                      const statusColors =
-                        status === "live"
-                          ? { background: "#dcfce7", color: "#166534" }
-                          : status === "inactive"
-                            ? { background: "#e5e7eb", color: "#374151" }
-                          : status === "invite_expired"
-                            ? { background: "#fee2e2", color: "#991b1b" }
-                            : { background: "#fff7ed", color: "#9a3412" };
-                      const statusInfo =
-                        status === "live"
-                          ? (user.last_sign_in_at
-                              ? `Last sign in: ${formatDateTime(user.last_sign_in_at)}`
-                              : "Password set")
-                          : status === "inactive"
-                            ? (user.inactive_marked_at
-                                ? `Deactivated: ${formatDateTime(user.inactive_marked_at)}`
-                                : "Deactivated for inactivity")
-                          : status === "invite_expired"
-                            ? (user.invite_expires_at
-                                ? `Invite expired: ${formatDateTime(user.invite_expires_at)}`
-                                : "Invite expired")
-                            : (user.invite_expires_at
-                                ? `Invite expires: ${formatDateTime(user.invite_expires_at)}`
-                                : "Awaiting password setup");
-                      const canDelete = role !== "admin" && role !== "manager";
-                      const isDeleting = deletingUserId === user.id;
-                      const isResending = resendingInviteUserId === user.id;
-                      const isInvitingContracts = invitingContractsUserId === user.id;
-                      const isEditing = editingUserId === user.id;
-                      const isSavingDivisions = savingUserDivisionsId === user.id;
-                      const canResendInvite = status === "pending_setup" || status === "invite_expired";
-                      const contractsLookupConfigured = user.contracts_lookup_configured !== false;
-                      const contractsLinked = !!user.contracts_linked;
-                      const contractsPendingSetup = !!user.contracts_pending_setup;
-                      const canInviteContracts = contractsLookupConfigured && !!user.email && !contractsLinked;
-                      return (
-                        <React.Fragment key={user.id}>
-                        <div
-                          style={{
-                            padding: "12px 16px",
-                            borderBottom: index < filteredUsers.length - 1 ? "1px solid #e5e7eb" : "none",
-                            display: "flex",
-                            justifyContent: "space-between",
-                            alignItems: "center",
-                            backgroundColor: index % 2 === 0 ? "#fff" : "#f9fafb"
-                          }}
-                        >
-                          <div>
-                            <div style={{ fontSize: 14, color: "#111827" }}>{user.email}</div>
-                            <div style={{ marginTop: 4, fontSize: 12, color: "#6b7280" }}>Divisions:</div>
-                            <div style={{ marginTop: 4, display: "flex", flexWrap: "wrap", gap: 6 }}>
-                              {divisions.length > 0 ? (
-                                divisions.map((divisionName) => {
-                                  const badgeStyle = getDivisionBadgeStyle(divisionName);
-                                  return (
-                                    <span
-                                      key={`${user.id}-${divisionName}`}
-                                      style={{
-                                        fontSize: 11,
-                                        fontWeight: 600,
-                                        padding: "2px 8px",
-                                        borderRadius: 999,
-                                        backgroundColor: badgeStyle.backgroundColor,
-                                        color: badgeStyle.color,
-                                        border: badgeStyle.border,
-                                      }}
-                                    >
-                                      {divisionName}
-                                    </span>
-                                  );
-                                })
-                              ) : (
-                                <span style={{ fontSize: 12, color: "#6b7280" }}>None assigned</span>
-                              )}
-                            </div>
-                            <div style={{ marginTop: 2, fontSize: 12, color: "#6b7280" }}>
-                              {statusInfo}
-                            </div>
-                          </div>
-                          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                            <span
-                              style={{
-                                fontSize: 12,
-                                fontWeight: 700,
-                                padding: "4px 10px",
-                                borderRadius: 12,
-                                backgroundColor: statusColors.background,
-                                color: statusColors.color,
-                              }}
-                            >
-                              {statusLabel}
-                            </span>
-                            <span
-                              style={{
-                                fontSize: 12,
-                                fontWeight: 600,
-                                padding: "4px 12px",
-                                borderRadius: 12,
-                                backgroundColor: role === "admin" ? "#dbeafe" : "#f3f4f6",
-                                color: role === "admin" ? "#1e40af" : "#6b7280"
-                              }}
-                            >
-                              {role.toUpperCase()}
-                            </span>
-                            <span
-                              style={{
-                                fontSize: 11,
-                                fontWeight: 700,
-                                padding: "4px 10px",
-                                borderRadius: 12,
-                                backgroundColor: !contractsLookupConfigured
-                                  ? "#e5e7eb"
-                                  : contractsPendingSetup
-                                    ? "#fef3c7"
-                                    : contractsLinked
-                                    ? "#dcfce7"
-                                    : "#fef3c7",
-                                color: !contractsLookupConfigured
-                                  ? "#374151"
-                                  : contractsPendingSetup
-                                    ? "#92400e"
-                                    : contractsLinked
-                                    ? "#166534"
-                                    : "#92400e",
-                              }}
-                            >
-                              {!contractsLookupConfigured
-                                ? "CONTRACTS OFF"
-                                : contractsPendingSetup
-                                  ? "CONTRACTS PENDING"
-                                  : contractsLinked
-                                  ? "CONTRACTS LINKED"
-                                  : "NOT LINKED"}
-                            </span>
-                            {canResendInvite && (
-                              <button
-                                onClick={() => resendInvite(user)}
-                                disabled={isResending}
-                                style={{
-                                  border: "none",
-                                  background: "#f59e0b",
-                                  color: "#fff",
-                                  borderRadius: 6,
-                                  padding: "4px 8px",
-                                  cursor: isResending ? "not-allowed" : "pointer",
-                                  fontSize: 12,
-                                  fontWeight: 600,
-                                }}
-                              >
-                                {isResending ? "Sending..." : "Resend Invite"}
-                              </button>
-                            )}
-                            {canInviteContracts && (
-                              <button
-                                onClick={() => inviteToContractsPortal(user)}
-                                disabled={isInvitingContracts}
-                                style={{
-                                  border: "none",
-                                  background: "#2563eb",
-                                  color: "#fff",
-                                  borderRadius: 6,
-                                  padding: "4px 8px",
-                                  cursor: isInvitingContracts ? "not-allowed" : "pointer",
-                                  fontSize: 12,
-                                  fontWeight: 600,
-                                }}
-                              >
-                                {isInvitingContracts ? "Inviting..." : "Invite to Contracts"}
-                              </button>
-                            )}
-                            <button
-                              onClick={() =>
-                                isEditing
-                                  ? cancelEditUserDivisions()
-                                  : startEditUserDivisions(user)
-                              }
-                              disabled={isSavingDivisions}
-                              style={{
-                                border: "1px solid #2563eb",
-                                background: "#fff",
-                                color: "#2563eb",
-                                borderRadius: 6,
-                                padding: "4px 8px",
-                                cursor: isSavingDivisions ? "not-allowed" : "pointer",
-                                fontSize: 12,
-                                fontWeight: 600,
-                              }}
-                            >
-                              {isEditing ? "Cancel" : "Edit"}
-                            </button>
-                            {isEditing && (
-                              <button
-                                onClick={() => saveUserDivisions(user)}
-                                disabled={isSavingDivisions}
-                                style={{
-                                  border: "none",
-                                  background: "#22c55e",
-                                  color: "#fff",
-                                  borderRadius: 6,
-                                  padding: "4px 8px",
-                                  cursor: isSavingDivisions ? "not-allowed" : "pointer",
-                                  fontSize: 12,
-                                  fontWeight: 600,
-                                }}
-                              >
-                                {isSavingDivisions ? "Saving..." : "Save"}
-                              </button>
-                            )}
-                            {canDelete && (
-                              <button
-                                onClick={() => handleDeleteUser(user)}
-                                disabled={isDeleting}
-                                aria-label={`Delete ${user.email}`}
-                                title="Delete user"
-                                style={{
-                                  border: "none",
-                                  background: "transparent",
-                                  color: "#b91c1c",
-                                  fontWeight: 700,
-                                  cursor: isDeleting ? "not-allowed" : "pointer",
-                                  padding: 0,
-                                  width: 18,
-                                  height: 18,
-                                  lineHeight: "18px",
-                                  textAlign: "center"
-                                }}
-                              >
-                                {isDeleting ? "…" : "x"}
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                        {isEditing && (
-                          <div
-                            style={{
-                              padding: "12px 16px",
-                              borderTop: "1px dashed #d1d5db",
-                              backgroundColor: "#f8fafc",
-                            }}
-                          >
-                            <div
-                              style={{
-                                marginBottom: 8,
-                                fontSize: 13,
-                                color: "#334155",
-                                fontWeight: 600,
-                              }}
-                            >
-                              Edit divisions for {user.email}
-                            </div>
-                            <div
-                              style={{
-                                display: "grid",
-                                gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
-                                gap: 8,
-                              }}
-                            >
-                              {availableDivisions.map((divisionName) => (
-                                <label
-                                  key={`${user.id}-${divisionName}`}
-                                  style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}
-                                >
-                                  <input
-                                    type="checkbox"
-                                    checked={editSelectedDivisions.includes(divisionName)}
-                                    onChange={() => toggleEditDivision(divisionName)}
-                                  />
-                                  <span>{divisionName}</span>
-                                </label>
-                              ))}
-                              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
-                                <input
-                                  type="checkbox"
-                                  checked={editIncludeOtherDivision}
-                                  onChange={(e) => setEditIncludeOtherDivision(e.target.checked)}
-                                />
-                                <span>Other</span>
-                              </label>
-                            </div>
-                            {editIncludeOtherDivision && (
-                              <input
-                                type="text"
-                                value={editOtherDivisionName}
-                                onChange={(e) => setEditOtherDivisionName(e.target.value)}
-                                placeholder="Enter new division name"
-                                style={{
-                                  width: "100%",
-                                  marginTop: 10,
-                                  padding: 8,
-                                  borderRadius: 6,
-                                  border: "1px solid #cbd5e1",
-                                  fontSize: 13,
-                                }}
-                              />
-                            )}
-                          </div>
-                        )}
-                        </React.Fragment>
-                      );
-                    })}
-                  </div>
-                )}
-              </>
-            )}
-          </div>
-        </div>
-      </div>
-    </div>
-  );
+  return <UserManagementView
+    users={allUsers}
+    regions={availableDivisions}
+    loading={loadingUsers}
+    lastSync={lastUsersSync ? formatDateTime(lastUsersSync) : ""}
+    usersError={[divisionLoadError, userLoadError ? "Could not load users. Refresh to try again." : "", usersStale ? "User data may be out of date. Refresh to sync." : ""].filter(Boolean).join(" ")}
+    regionsUnavailable={!!divisionLoadError}
+    recipientsByRegion={recipientsByRegion}
+    recipientLoadError={recipientLoadError}
+    notificationReviews={notificationReviews}
+    onSaveRecipients={saveRegionalRecipients}
+    onReviewNotification={reviewNotification}
+    onTestRecipients={sendRegionalTest}
+    driveByRegion={driveByRegion}
+    driveLoadError={driveLoadError}
+    onSaveDrive={saveRegionalDrive}
+    onValidateDrive={validateDriveFolder}
+    message={message}
+    busy={loading || !!savingUserDivisionsId}
+    actionsBusy={!!deletingUserId || !!resendingInviteUserId || !!invitingContractsUserId}
+    onRefresh={() => { loadAvailableDivisions({ force: true }); loadAllUsers({ force: true }); loadRegionalNotifications(); loadRegionalDrive(); }}
+    onCreate={createUser}
+    onEdit={saveUserDivisions}
+    onDelete={handleDeleteUser}
+    onResend={resendInvite}
+    onInviteContracts={inviteToContractsPortal}
+    onOpenUserDialog={() => setMessage("")}
+  />;
 }
 
 /* ===========================
@@ -3053,6 +2535,7 @@ function PlantManagementPage({ currentUser }) {
 
 function DefectsPage({ activeTab }) {
   const [defects, setDefects] = useState([]);
+  const [driveStatuses, setDriveStatuses] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
@@ -3077,6 +2560,21 @@ function DefectsPage({ activeTab }) {
   const [lastDefectsSync, setLastDefectsSync] = useState(null);
   const [lastAdminUsersSync, setLastAdminUsersSync] = useState(null);
   const pendingUploadFilesRef = useRef({});
+
+  async function loadDriveStatuses() {
+    try {
+      const rows = await loadPlantPages(withAuthRetry, () => supabase.from("regional_drive_jobs")
+        .select("id,defect_id,state,created_at").order("created_at", { ascending: false }).order("id", { ascending: false }));
+      const latest = {};
+      rows.forEach((row) => { if (!latest[row.defect_id]) latest[row.defect_id] = row; });
+      setDriveStatuses(latest);
+      return latest;
+    } catch (error) {
+      console.error("Could not load Drive save statuses:", error);
+      setDriveStatuses(null);
+      return null;
+    }
+  }
 
   async function loadAdminUsers() {
     let hadCache = false;
@@ -3182,7 +2680,7 @@ function DefectsPage({ activeTab }) {
         canViewDefectWithScope(defect, scope)
       );
       setDefects(scopedCached);
-      setDefectsStale(false);
+      setDefectsStale(true);
       setLoading(false);
       if (cachedDefectsTs) {
         setLastDefectsSync(cachedDefectsTs);
@@ -3277,6 +2775,7 @@ function DefectsPage({ activeTab }) {
     void resumeSessionIfNeeded();
     loadDefects();
     loadAdminUsers();
+    loadDriveStatuses();
   }, [activeTab]);
 
   // Reset selected recipient when modal opens/closes
@@ -3284,18 +2783,16 @@ function DefectsPage({ activeTab }) {
     setSelectedRecipientEmail("");
   }, [selectedDefectForReport]);
 
-  async function uploadToDriveViaFunction(pdfBase64, filename) {
+  async function uploadToDriveViaFunction(pdfBase64, filename, defectId, newReport) {
     const { data, error } = await supabase.functions.invoke("upload-drive", {
-      body: { filename, pdfBase64 },
+      body: { action: "save", filename, pdfBase64, defectId, newReport },
     });
 
     if (error) {
       throw error;
     }
 
-    if (!data?.success) {
-      throw new Error(data?.error || "Drive upload failed");
-    }
+    if (!data || typeof data.complete !== "boolean") throw new Error("Drive save outcome unavailable");
 
     return data;
   }
@@ -3436,8 +2933,15 @@ function DefectsPage({ activeTab }) {
 
   async function saveToDrive(defect) {
     try {
-      const { data: auth } = await supabase.auth.getUser();
-      const performer = auth?.user?.email ?? "Admin Portal";
+      const statuses = await loadDriveStatuses();
+      if (!statuses) {
+        alert("Drive status is unavailable. Refresh before trying again.");
+        return;
+      }
+      const currentJob = statuses[defect.id];
+      const newReport = !currentJob || currentJob.state === "complete";
+      if (newReport && (currentJob || defect.drive_file_id || defect.drive_file_url) &&
+          !window.confirm("Create a new Drive report? Existing reports will be retained.")) return;
       const dateStr = new Date().toISOString().split('T')[0];
       const shortDesc = (defect.title || 'Report').substring(0, 30).replace(/[^a-zA-Z0-9]/g, '-');
       const filename = `Defect-Report-${defect.asset}-${shortDesc}-${dateStr}.pdf`;
@@ -3507,51 +3011,15 @@ function DefectsPage({ activeTab }) {
       const pdfBase64 = await blobToBase64(pdfBlob);
 
       console.log("Uploading PDF to Google Drive...");
-      const driveResult = await uploadToDriveViaFunction(pdfBase64, filename);
-      const driveFileId = driveResult?.id || "";
-      const driveFileUrl =
-        driveResult?.webViewLink ||
-        (driveFileId ? `https://drive.google.com/file/d/${driveFileId}/view` : "");
-
-      const { data: driveRows, error: driveUpdateError } = await supabase
-        .from("defects")
-        .update({
-          drive_file_id: driveFileId || null,
-          drive_file_url: driveFileUrl || null,
-        })
-        .eq("id", defect.id)
-        .select("id");
-
-      if (driveUpdateError) {
-        throw driveUpdateError;
-      }
-      // RLS filters a blocked update to zero rows without an error.
-      if (!driveRows || driveRows.length === 0) {
-        throw new Error("The defect could not be updated. Maintenance may be in progress.");
-      }
-
-      await supabase.from("defect_activity").insert({
-        defect_id: defect.id,
-        message: `PDF report saved to Google Drive: ${filename}`,
-        performed_by: performer
-      });
-
-      setDefects((prev) => {
-        const next = prev.map((row) =>
-          row.id === defect.id
-            ? { ...row, drive_file_id: driveFileId, drive_file_url: driveFileUrl }
-            : row
-        );
-        writeCache(CACHE_KEYS.defects, next);
-        return next;
-      });
-
-      await loadActivity(defect.id);
-      
-      alert(`Report PDF saved to Google Drive successfully!`);
+      setDriveStatuses((previous) => ({ ...previous, [defect.id]: { state: "pending" } }));
+      const result = await uploadToDriveViaFunction(pdfBase64, filename, defect.id, newReport);
+      await Promise.all([loadDefects(), loadDriveStatuses(), loadActivity(defect.id)]);
+      if (result.complete) alert("Report PDF saved to all configured Drive destinations.");
+      else alert(`Drive save incomplete: ${result.confirmed} of ${result.total} destinations confirmed.\n${(result.destinations || []).map((item) => `${item.name}: ${item.state === "confirmed" ? "confirmed" : "not confirmed"}`).join("\n")}\nUse Save to Drive again to retry outstanding destinations.`);
     } catch (err) {
       console.error("Google Drive save error:", err);
-      alert(`Error saving to Google Drive: ${err.message}\n\nCheck browser console for details.`);
+      await loadDriveStatuses();
+      alert("Drive save could not be confirmed. Refresh and retry outstanding destinations.");
     }
   }
 
@@ -4556,7 +4024,8 @@ function DefectsPage({ activeTab }) {
                       ? `https://drive.google.com/file/d/${d.drive_file_id}/view`
                       : ""
                   );
-                  const driveSaved = Boolean(driveFileUrl);
+                  const driveJob = driveStatuses?.[d.id];
+                  const driveSaved = !!driveStatuses && !defectsStale && (!driveJob || driveJob.state === "complete") && Boolean(driveFileUrl);
 
                   return (
                     <React.Fragment key={d.id}>
@@ -4607,7 +4076,7 @@ function DefectsPage({ activeTab }) {
                             title={
                               driveSaved
                                 ? "Open Drive report"
-                                : "Report not stored in Drive yet"
+                                : !driveStatuses ? "Drive status unavailable" : driveJob && driveJob.state !== "complete" ? "Drive save incomplete" : "Report not stored in Drive yet"
                             }
                           >
                             Drive

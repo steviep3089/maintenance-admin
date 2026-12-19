@@ -1,0 +1,46 @@
+.um-tabs { display: flex; gap: 5px; border-bottom: 1px solid #dbe3ec; margin-bottom: 20px; overflow-x: auto; }
+.um-tabs button { border: 0; border-bottom: 3px solid transparent; background: none; padding: 12px 16px; color: #64748b; font: inherit; font-size: 14px; font-weight: 650; cursor: pointer; white-space: nowrap; }
+.um-tabs button.active { border-bottom-color: #2563eb; color: #1d4ed8; }
+.um-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.um-preview, .um-warning { margin: 0 0 18px; border: 1px solid #f4d791; border-radius: 8px; background: #fffbeb; color: #854d0e; padding: 12px 15px; font-size: 13px; }
+.um-warning strong, .um-warning span { display: block; margin-bottom: 5px; }
+.um-warning button { border: 0; padding: 4px 14px 0 0; background: none; color: #92400e; font: inherit; font-weight: 700; text-decoration: underline; cursor: pointer; }
+.um-preview { background: #eff6ff; border-color: #bfdbfe; color: #1e40af; }
+.um-table th:nth-child(1) { width: 13%; } .um-table th:nth-child(2) { width: 22%; } .um-table th:nth-child(3) { width: 12%; }
+.um-table th:nth-child(4) { width: 25%; } .um-table th:nth-child(5) { width: 14%; } .um-table th:nth-child(6) { width: 14%; }
+.um-status { display: inline-block; border-radius: 999px; padding: 4px 9px; font-size: 11px; font-weight: 700; white-space: nowrap; }
+.um-status-good { background: #dcfce7; color: #166534; } .um-status-warn { background: #fef3c7; color: #92400e; }
+.um-muted, .um-help { color: #64748b; font-size: 13px; } .um-help { margin: 0; line-height: 1.5; }
+.um-account-detail { display: block; color: #64748b; margin-top: 4px; }
+.um-all { display: flex !important; flex-direction: row !important; align-items: center; gap: 9px !important; padding: 5px 0; }
+.um-all input { width: 16px; height: 16px; } .pm-regions .um-help { margin: 2px 0 12px; }
+.um-page .pm-form > label { flex: none; }
+.um-error { color: #b91c1c; font-size: 13px; margin: 0; }
+.um-route-list { padding: 12px 20px 20px; }
+.um-route-row { display: grid; grid-template-columns: minmax(0, 1fr) 120px 120px auto; align-items: center; gap: 14px; padding: 16px 0; border-bottom: 1px solid #e8edf3; font-size: 13px; }
+.um-route-row:last-child { border-bottom: 0; }
+.um-route-row p { margin: 5px 0 0; color: #64748b; overflow-wrap: anywhere; }
+.um-count { color: #52657e; }
+.um-inline { display: flex; gap: 10px; align-items: end; }
+.um-inline label { flex: 1 1 0; }
+.um-list h3 { font-size: 14px; margin: 0 0 8px; }
+.um-list-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; border-top: 1px solid #edf1f6; padding: 10px 0; font-size: 13px; overflow-wrap: anywhere; }
+.um-list-row small { display: block; margin-top: 3px; }
+.um-remove { border: 0; background: none; color: #b91c1c; font: inherit; font-size: 13px; cursor: pointer; }
+.um-suggestions { display: grid; max-height: 180px; overflow-y: auto; border: 1px solid #e2e8f0; border-radius: 6px; margin-top: -14px; }
+.um-suggestions button { border: 0; border-bottom: 1px solid #edf1f6; background: white; text-align: left; padding: 9px; cursor: pointer; }
+.um-suggestions small { display: block; color: #64748b; }
+.um-destination { border: 1px solid #e2e8f0; border-radius: 8px; padding: 13px; }
+.um-destination-title { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; font-size: 13px; }
+.um-add { align-self: flex-start; }
+.um-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.um-page .pm-machine-card p { color: #64748b; font-size: 13px; margin: 6px 0; overflow-wrap: anywhere; }
+.um-card-actions { margin-top: 12px; }
+@media (max-width: 1100px) { .um-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 700px) {
+  .um-tabs button { padding: 11px 10px; font-size: 13px; }
+  .um-route-row { grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+  .um-route-row > div { grid-column: 1 / -1; }
+  .um-route-row .pm-button { grid-column: 2; grid-row: 2 / span 2; }
+  .um-inline { align-items: stretch; flex-direction: column; }
+}

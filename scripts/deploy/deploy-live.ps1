@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 $LiveRef = 'zebksrihswwwlejdiboq'
 $Allowed = @('create-user', 'delete-user', 'get-admin-users', 'list-users', 'resend-invite',
   'send-report-email', 'upload-drive', 'invite-contracts-portal', 'notify-defect', 'notify-expiring-invites',
-  'contracts-asset-lookup')
+  'contracts-asset-lookup', 'review-regional-notification', 'test-regional-notification')
 
 if ($Allowed -notcontains $Function) { throw "Refusing: '$Function' is not one of the allowed LIVE functions: $($Allowed -join ', ')" }
 

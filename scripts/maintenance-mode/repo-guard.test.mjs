@@ -9,7 +9,7 @@ import { execFileSync } from "node:child_process";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const LIVE = "zebksrihswwwlejdiboq";
 const TESTING = "etffoumsopxjptnmhvwh";
-const LIVE_FUNCTIONS = ["create-user", "delete-user", "get-admin-users", "list-users", "resend-invite", "send-report-email", "upload-drive", "invite-contracts-portal", "notify-defect", "notify-expiring-invites", "contracts-asset-lookup"];
+const LIVE_FUNCTIONS = ["create-user", "delete-user", "get-admin-users", "list-users", "resend-invite", "send-report-email", "upload-drive", "invite-contracts-portal", "notify-defect", "notify-expiring-invites", "contracts-asset-lookup", "review-regional-notification", "test-regional-notification"];
 
 const walk = (d) => readdirSync(d).flatMap((n) => { const p = join(d, n); return statSync(p).isDirectory() ? walk(p) : [p]; });
 const read = (p) => readFileSync(p, "utf8");

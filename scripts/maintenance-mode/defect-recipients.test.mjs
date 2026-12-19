@@ -92,7 +92,12 @@ for (const [name, file] of [
   test(`${name} handler uses division recipients, never all admins, no deactivation`, () => {
     const src = readFileSync(file, 'utf8')
     assert.match(src, /getDefectNotificationSafety/)
-    assert.match(src, /findDivisionAdminEmails\(supabase, divisionId\)/)
+    if (name === 'production') {
+      assert.match(src, /findRegionalRecipientEmails/)
+      assert.doesNotMatch(src, /findDivisionAdminEmails/)
+    } else {
+      assert.match(src, /findDivisionAdminEmails\(supabase, divisionId\)/)
+    }
     assert.match(src, /DEFECT_EMAILS_ENABLED/)
     assert.doesNotMatch(src, /\.eq\('role', 'admin'\)/)
     assert.doesNotMatch(src, /NOTIFICATIONS_DRY_RUN/)

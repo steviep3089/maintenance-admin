@@ -1,103 +1,13 @@
 import { verifySignedRequest } from "../_shared/signed_request.ts"
 import { runNotificationOnce } from "../_shared/notification_dedup.ts"
-import { encodeBodyBase64, encodeSubject } from "../_shared/mime.ts"
+import { sendNotificationEmail } from "../_shared/notification_smtp.ts"
 import { getDefectNotificationSafety } from "../_shared/notification_safety.ts"
-import { findDivisionAdminEmails, parseDivisionId } from "../_shared/defect_recipients.ts"
+import { parseDivisionId } from "../_shared/defect_recipients.ts"
+import { findRegionalRecipientEmails } from "../_shared/regional_recipients.ts"
+import { deliverRegionalNotification } from "../_shared/regional_delivery.ts"
 import { escapeHtml } from "../_shared/html.ts"
 import { createNotificationAdminClient } from "../_shared/notification_supabase.ts"
 import { getNotificationSigningKey } from "../_shared/notification_signing_key.ts"
-
-const GMAIL_USER = Deno.env.get('GMAIL_USER')!
-const GMAIL_APP_PASSWORD = Deno.env.get('GMAIL_APP_PASSWORD')!
-
-async function sendEmail(to: string, subject: string, html: string) {
-  if (
-    !/^[^\s<>@]+@[^\s<>@]+$/.test(to) ||
-    !/^[^\s<>@]+@[^\s<>@]+$/.test(GMAIL_USER) ||
-    /[\r\n]/.test(subject)
-  ) {
-    throw new Error('Invalid notification email header')
-  }
-
-  const conn = await Deno.connectTls({
-    hostname: "smtp.gmail.com",
-    port: 465,
-  })
-
-  const encoder = new TextEncoder()
-  const decoder = new TextDecoder()
-  let pending = ''
-
-  async function writeBytes(bytes: Uint8Array) {
-    let offset = 0
-    while (offset < bytes.length) {
-      const count = await conn.write(bytes.subarray(offset))
-      if (count === 0) throw new Error('SMTP connection closed')
-      offset += count
-    }
-  }
-
-  async function readResponse(expectedCodes: string[]) {
-    const lines: string[] = []
-    while (true) {
-      const lineEnd = pending.indexOf('\r\n')
-      if (lineEnd >= 0) {
-        const line = pending.slice(0, lineEnd)
-        pending = pending.slice(lineEnd + 2)
-        lines.push(line)
-
-        const match = /^(\d{3})([ -])/.exec(line)
-        if (!match) throw new Error('Invalid SMTP response')
-        if (match[2] === ' ') {
-          if (!expectedCodes.includes(match[1])) {
-            throw new Error('SMTP command rejected')
-          }
-          return lines.join('\n')
-        }
-        continue
-      }
-
-      const buffer = new Uint8Array(1024)
-      const count = await conn.read(buffer)
-      if (count === null || count === 0) throw new Error('SMTP connection closed')
-      pending += decoder.decode(buffer.subarray(0, count))
-    }
-  }
-
-  async function sendCommand(command: string, expectedCodes: string[]) {
-    await writeBytes(encoder.encode(`${command}\r\n`))
-    return await readResponse(expectedCodes)
-  }
-
-  try {
-    await readResponse(['220'])
-    await sendCommand('EHLO localhost', ['250'])
-    await sendCommand('AUTH LOGIN', ['334'])
-    await sendCommand(btoa(GMAIL_USER), ['334'])
-    await sendCommand(btoa(GMAIL_APP_PASSWORD), ['235'])
-    await sendCommand(`MAIL FROM:<${GMAIL_USER}>`, ['250'])
-    await sendCommand(`RCPT TO:<${to}>`, ['250', '251'])
-    await sendCommand('DATA', ['354'])
-
-    const email = [
-      `From: ${GMAIL_USER}`,
-      `To: ${to}`,
-      `Subject: ${encodeSubject(subject)}`,
-      'MIME-Version: 1.0',
-      'Content-Type: text/html; charset=UTF-8',
-      'Content-Transfer-Encoding: base64',
-      '',
-      encodeBodyBase64(html),
-    ].join('\r\n')
-
-    const dotStuffedEmail = email.replace(/(^|\r\n)\./g, '$1..')
-    await writeBytes(encoder.encode(`${dotStuffedEmail}\r\n.\r\n`))
-    await readResponse(['250'])
-    await sendCommand('QUIT', ['221'])
-  } finally {
-    conn.close()
-  }
-}
 
 const SIGNING_KEY = getNotificationSigningKey(
   Deno.env.get('DEFECT_WEBHOOK_SIGNING_KEY'),
@@ -183,29 +93,60 @@ Deno.serve(async (req: Request) => {
       'notify-defect',
       auth.verified.requestId,
       async () => {
-    // Recipients are the active admins assigned to this defect's division. A defect without a valid division is
-    // never sent to all admins; it completes with nothing sent (a retry could not fix a missing division).
+    // A defect without a valid division is never sent to all recipients.
     const divisionId = parseDivisionId(defect.division_id)
+    const priority = typeof defect.priority === 'number' ? defect.priority : 0
     if (!divisionId) {
-      console.warn('Defect has no valid division; notification skipped')
-      return new Response(
-        JSON.stringify({ success: true, message: 'No division assigned; notification skipped', sent: 0, total: 0 }),
-        { headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      if (safety.dryRun) return new Response(
+        JSON.stringify({ success: true, message: 'Dry run: no valid region', sent: 0, total: 0 }),
+        { headers: { ...corsHeaders, "Content-Type": "application/json" } },
       )
+      const { error } = await supabase.rpc('record_unrouted_notification', {
+        p_request_id: auth.verified.requestId, p_division_id: null,
+        p_priority: priority, p_reason: 'no_valid_region',
+      })
+      if (error) throw new Error('Could not record unrouted notification')
+      throw new Error('Defect has no valid region; notification requires review')
     }
 
-    const adminEmails = await findDivisionAdminEmails(supabase, divisionId)
+    const recipientResult = await findRegionalRecipientEmails({
+      getRecipients: async (id) => {
+        const recipients: Array<{ user_id: string | null; email: string | null }> = []
+        for (let offset = 0; ; offset += 500) {
+          const { data, error } = await supabase.from('regional_notification_recipients')
+            .select('user_id,email').eq('division_id', id).order('id').range(offset, offset + 499)
+          if (error || !data) return { data: null, error: error || new Error('Invalid recipient response') }
+          recipients.push(...data)
+          if (data.length < 500) return { data: recipients, error: null }
+        }
+      },
+      getUser: (id) => supabase.auth.admin.getUserById(id),
+    }, divisionId)
+    const recipientEmails = recipientResult.emails
 
-    if (adminEmails.length === 0) {
-      console.log('No active division admins to notify')
-      return new Response(
-        JSON.stringify({ success: true, message: 'No eligible recipients', sent: 0, total: 0 }),
-        { headers: { ...corsHeaders, "Content-Type": "application/json" } }
+    if (recipientResult.invalid > 0 && recipientEmails.length > 0 && !safety.dryRun) {
+      const { error } = await supabase.rpc('record_unrouted_notification', {
+        p_request_id: auth.verified.requestId, p_division_id: divisionId,
+        p_priority: priority, p_reason: 'invalid_recipients',
+      })
+      if (error) throw new Error('Could not record invalid recipient configuration')
+    }
+
+    if (recipientEmails.length === 0) {
+      console.warn('No configured active regional recipients; notification skipped')
+      if (safety.dryRun) return new Response(
+        JSON.stringify({ success: true, message: 'Dry run: no eligible recipients', sent: 0, total: 0 }),
+        { headers: { ...corsHeaders, "Content-Type": "application/json" } },
       )
+      const { error } = await supabase.rpc('record_unrouted_notification', {
+        p_request_id: auth.verified.requestId, p_division_id: divisionId,
+        p_priority: priority, p_reason: 'no_recipients',
+      })
+      if (error) throw new Error('Could not record unrouted notification')
+      throw new Error('No configured active regional recipients; notification requires review')
     }
 
     // Determine urgency based on priority
-    const priority = typeof defect.priority === 'number' ? defect.priority : 0
     const isUrgent = priority === 1 || priority === 2
     const priorityLabels: Record<number, string> = {
       1: 'Dangerous',
@@ -312,28 +253,33 @@ Deno.serve(async (req: Request) => {
     if (safety.dryRun) {
       console.warn('Dry run enabled; skipping defect notification emails')
       return new Response(
-        JSON.stringify({ success: true, message: 'Dry run: notification skipped', sent: 0, total: adminEmails.length }),
+        JSON.stringify({ success: true, message: 'Dry run: notification skipped', sent: 0, total: recipientEmails.length }),
         { headers: { ...corsHeaders, "Content-Type": "application/json" } }
       )
     }
 
-    let failedDeliveries = 0
-    for (const email of adminEmails) {
-      try {
-        await sendEmail(email, subject, html)
-      } catch {
-        failedDeliveries++
-      }
-    }
-    if (failedDeliveries > 0) {
-      throw new EmailDeliveryError('One or more notification emails failed')
+    const { error: eventError } = await supabase.rpc('record_regional_notification_event', {
+      p_request_id: auth.verified.requestId,
+      p_defect_id: defect.id,
+      p_division_id: divisionId,
+      p_subject: subject,
+      p_html: html,
+    })
+    if (eventError) throw new Error('Could not record notification for recovery')
+
+    const delivery = await deliverRegionalNotification(
+      supabase, auth.verified.requestId, recipientEmails,
+      (email) => sendNotificationEmail(email, subject, html),
+    )
+    if (delivery.unresolved > 0) {
+      throw new EmailDeliveryError('One or more notification deliveries require review')
     }
 
     return new Response(
       JSON.stringify({ 
         success: true, 
-        sent: adminEmails.length, 
-        total: adminEmails.length
+        sent: delivery.sent,
+        total: recipientEmails.length
       }),
       { headers: { ...corsHeaders, "Content-Type": "application/json" } }
     )

@@ -7,8 +7,8 @@ The old `maintenance-admin-testbranch` folder is an archive: never deploy from i
 
 | Path | Purpose |
 |---|---|
-| `supabase/functions/` | The eleven LIVE functions + `_shared/`. Only deployable folder. |
-| `supabase/config.toml` | `verify_jwt=false` for the eleven functions (auth is done in each handler). No `project_id`. |
+| `supabase/functions/` | The LIVE functions + `_shared/`. Only deployable folder. |
+| `supabase/config.toml` | `verify_jwt=false` for the allow-listed functions (auth is done in each handler). No `project_id`. |
 | `supabase/migrations/` | Migration history (already applied on LIVE). Do not `db push`. |
 | `supabase/held/` | Inert Maintenance Mode enforcement drafts. |
 | `supabase/sql/notifications`, `sql/hardening` | LIVE SQL drafts with rollbacks. Run manually in the SQL editor after review. |
@@ -23,7 +23,7 @@ The old `maintenance-admin-testbranch` folder is an archive: never deploy from i
 .\scripts\deploy\deploy-live.ps1 -Function notify-defect
 ```
 
-Safeguards: allow-list of eleven names, hard-coded LIVE ref and explicit `--remote` (ignores `supabase/.temp`),
+Safeguards: allow-list of function names, hard-coded LIVE ref and explicit `--remote` (ignores `supabase/.temp`),
 must run from the `maintenance-admin` repo on `master` with a clean tree, prints file hash, requires typing the name,
 always `--no-verify-jwt`. Never run `supabase functions deploy` bare or without a name.
 

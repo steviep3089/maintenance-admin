@@ -167,21 +167,21 @@ serve(async (req) => {
     const maintenanceBlock = await enforceMaintenance(supabase, caller.id, corsHeaders)
     if (maintenanceBlock) return maintenanceBlock
 
-    // Get all users
-    const { data: authData, error: authError } = await supabase.auth.admin.listUsers()
-
-    if (authError) {
-      console.error('Auth error:', authError)
-      throw authError
+    const authUsers = []
+    for (let page = 1; ; page++) {
+      const { data, error } = await supabase.auth.admin.listUsers({ page, perPage: 1000 })
+      if (error) throw error
+      authUsers.push(...data.users)
+      if (data.users.length < 1000) break
     }
 
-    const { data: rolesData, error: rolesError } = await supabase
-      .from("user_roles")
-      .select("user_id, role")
-
-    if (rolesError) {
-      console.error("Role load error:", rolesError)
-      throw rolesError
+    const rolesData = []
+    for (let offset = 0; ; offset += 500) {
+      const { data, error } = await supabase.from("user_roles")
+        .select("user_id, role").order("user_id").range(offset, offset + 499)
+      if (error) throw error
+      rolesData.push(...data)
+      if (data.length < 500) break
     }
 
     const rolesMap: Record<string, string> = {}
@@ -189,13 +189,14 @@ serve(async (req) => {
       rolesMap[row.user_id] = row.role
     })
 
-    const { data: userDivisionRows, error: userDivisionError } = await supabase
-      .from("user_divisions")
-      .select("user_id, divisions(name)")
-
-    if (userDivisionError) {
-      console.error("Division load error:", userDivisionError)
-      throw userDivisionError
+    const userDivisionRows = []
+    for (let offset = 0; ; offset += 500) {
+      const { data, error } = await supabase.from("user_divisions")
+        .select("user_id, divisions(name)").order("user_id").order("division_id")
+        .range(offset, offset + 499)
+      if (error) throw error
+      userDivisionRows.push(...data)
+      if (data.length < 500) break
     }
 
     const divisionMap: Record<string, string[]> = {}
@@ -211,6 +212,16 @@ serve(async (req) => {
       divisionMap[userId].push(divisionName)
     })
 
+    const allDivisionRows = []
+    for (let offset = 0; ; offset += 500) {
+      const { data, error } = await supabase.from("user_all_divisions")
+        .select("user_id").order("user_id").range(offset, offset + 499)
+      if (error) throw error
+      allDivisionRows.push(...data)
+      if (data.length < 500) break
+    }
+    const allDivisionUsers = new Set((allDivisionRows || []).map((row) => row.user_id))
+
     let contractsByEmail: Record<string, { id: string; pendingSetup: boolean }> = {}
     try {
       contractsByEmail = await listContractsUsersByEmailMap()
@@ -219,7 +230,7 @@ serve(async (req) => {
     }
 
     // Map to simple format
-    const users = authData.users.map((user) => {
+    const users = authUsers.map((user) => {
       const accountStatus = getAccountStatus(user)
       const email = String(user.email || '').trim().toLowerCase()
       const contractsLookup = contractsByEmail[email]
@@ -230,6 +241,7 @@ serve(async (req) => {
         email: user.email,
         role: rolesMap[user.id] || "user",
         divisions: (divisionMap[user.id] || []).sort((a, b) => a.localeCompare(b)),
+        all_regions: allDivisionUsers.has(user.id),
         contracts_linked: !!contractsUserId,
         contracts_user_id: contractsUserId,
         contracts_pending_setup: contractsPendingSetup,

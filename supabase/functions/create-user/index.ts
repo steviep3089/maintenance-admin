@@ -124,7 +124,7 @@ serve(async (req) => {
     const auth = await authorizeAdmin(req, supabase, corsHeaders)
     if (auth.denied) return auth.denied
 
-    const { email, role, redirectTo, divisions = [], otherDivisionName = "" } = await req.json()
+    const { email, role, redirectTo, divisions = [], otherDivisionName = "", allRegions = false } = await req.json()
     const inviteSentAt = new Date().toISOString()
 
     if (typeof email !== 'string' || !EMAIL_PATTERN.test(email)) {
@@ -132,6 +132,9 @@ serve(async (req) => {
     }
     if (!ALLOWED_ROLES.includes(role)) {
       throw new Error('Invalid role')
+    }
+    if (typeof allRegions !== 'boolean') {
+      throw new Error('Invalid regional access')
     }
     if (redirectTo !== undefined && redirectTo !== null && typeof redirectTo !== 'string') {
       throw new Error('Invalid redirectTo')
@@ -264,7 +267,7 @@ serve(async (req) => {
         }
       }
 
-      if (divisionIds.length > 0) {
+      if (divisionIds.length > 0 && !allRegions) {
         const { error: assignmentError } = await supabase
           .from("user_divisions")
           .insert(
@@ -278,6 +281,16 @@ serve(async (req) => {
           await supabase.auth.admin.deleteUser(linkData.user.id)
           throw new Error(`Failed to assign divisions: ${assignmentError.message}`)
         }
+      }
+    }
+
+    if (allRegions) {
+      const { error: allRegionsError } = await supabase
+        .from("user_all_divisions")
+        .insert({ user_id: linkData.user.id })
+      if (allRegionsError) {
+        await supabase.auth.admin.deleteUser(linkData.user.id)
+        throw new Error('Failed to assign all-region access')
       }
     }
 
@@ -320,6 +333,7 @@ serve(async (req) => {
           email: linkData.user.email,
           role: role,
           divisions: normalizedDivisionNames,
+          all_regions: allRegions,
         }
       }),
       { headers: { ...corsHeaders, "Content-Type": "application/json" } }
@@ -329,9 +343,9 @@ serve(async (req) => {
     console.error('Exception:', error)
     
     // Return proper error messages for common cases
-    let errorMessage = error.message || 'Unknown error'
+    let errorMessage = 'Could not create the user. Check the user list before trying again.'
     
-    if (error.message?.includes('already been registered')) {
+    if (error instanceof Error && error.message.includes('already been registered')) {
       errorMessage = 'A user with this email already exists'
     }
     

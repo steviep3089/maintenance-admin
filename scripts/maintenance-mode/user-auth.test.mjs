@@ -20,6 +20,7 @@ const { getAuthenticatedUser } = await import(pathToFileURL(join(root, "supabase
 const SECURED = [
   "create-user", "delete-user", "get-admin-users", "list-users",
   "resend-invite", "send-report-email", "upload-drive", "invite-contracts-portal",
+  "review-regional-notification", "test-regional-notification",
 ];
 const b64 = (o) => Buffer.from(typeof o === "string" ? o : JSON.stringify(o)).toString("base64url");
 const USER_ID = "00000000-0000-4000-8000-0000000000aa";
